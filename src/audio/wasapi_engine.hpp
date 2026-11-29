@@ -40,6 +40,9 @@ public:
     float takeInputPeak() { return inPeak_.exchange(0.0f); }
     float takeOutputPeak() { return outPeak_.exchange(0.0f); }
 
+    // Mono copy of the processed output for analysis. UI thread only; returns samples read.
+    std::size_t readTap(float* dst, std::size_t n) { return tap_.read(dst, n); }
+
     // Set by worker threads if a device disappears or an unrecoverable error occurs.
     bool failed() const { return failed_.load(); }
     std::string lastError() const;
@@ -50,6 +53,7 @@ private:
 
     Chain chain_;
     RingBuffer ring_;
+    RingBuffer tap_{1 << 15};
     std::atomic<bool> running_{false}, failed_{false};
     std::atomic<float> inPeak_{0.0f}, outPeak_{0.0f};
 };

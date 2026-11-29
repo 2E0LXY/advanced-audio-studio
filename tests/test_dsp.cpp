@@ -1,4 +1,5 @@
 #include "../src/core/chain.hpp"
+#include "../src/core/spectrum.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -136,6 +137,30 @@ int main() {
         bool ok = true;
         for (float v : b) ok = ok && std::isfinite(v);
         CHECK(ok, "extreme parameters stay finite");
+    }
+
+    // FFT: 1 kHz sine at 0.5 amplitude peaks at the right bin with ~-6 dBFS.
+    {
+        SpectrumAnalyser sa(4096, sr);
+        std::vector<float> x(4096);
+        for (std::size_t i = 0; i < x.size(); ++i)
+            x[i] = static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 1000.0 * i / sr));
+        sa.push(x.data(), x.size());
+        sa.compute(0.0f);
+        std::size_t peak = 0;
+        for (std::size_t k = 1; k < sa.bins(); ++k)
+            if (sa.db()[k] > sa.db()[peak]) peak = k;
+        CHECK(std::fabs(sa.binFreq(peak) - 1000.0) < 12.0, "FFT peak at 1 kHz");
+        CHECK(std::fabs(sa.db()[peak] + 6.0) < 1.5, "FFT peak amplitude ~-6 dBFS");
+    }
+    // Response curve: flat by default; +6 dB band shows at its centre.
+    {
+        Settings s;
+        CHECK(std::fabs(eqResponseDb(s, 1000, sr)) < 0.01, "response flat by default");
+        s.bands[5].gainDb = 6.0f;
+        CHECK(std::fabs(eqResponseDb(s, 1000, sr) - 6.0) < 0.5, "response shows +6 dB at 1 kHz");
+        s.bypass = true;
+        CHECK(eqResponseDb(s, 1000, sr) == 0.0, "response flat when bypassed");
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);

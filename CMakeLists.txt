@@ -31,6 +31,8 @@ if(AAS_BUILD_APP AND WIN32)
         src/app/mainwindow.cpp
         src/app/mainwindow.hpp
         src/app/preset.hpp
+        src/app/spectrumwidget.cpp
+        src/app/spectrumwidget.hpp
         src/audio/wasapi_engine.cpp
         src/audio/wasapi_engine.hpp
         src/audio/ring_buffer.hpp)

@@ -13,6 +13,7 @@ class QProgressBar;
 class QPushButton;
 class QSlider;
 class QTimer;
+class SpectrumWidget;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -45,6 +46,7 @@ private:
     QDoubleSpinBox *hpfFreq_{}, *gateThr_{}, *compThr_{}, *compRatio_{}, *compMakeup_{}, *limCeil_{};
     std::array<QSlider*, aas::kNumBands> bandSliders_{};
     std::array<QLabel*, aas::kNumBands> bandLabels_{};
+    SpectrumWidget* spectrum_{};
     QTimer* timer_{};
     bool loading_ = false;
 };

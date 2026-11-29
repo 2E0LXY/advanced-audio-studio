@@ -26,5 +26,6 @@ DSP core (`src/core`) is header-only and portable; tests build on any platform w
 
 ## Status
 
-- DSP core: tested (filter response, gate, compressor, limiter, bypass, stability).
+- DSP core: tested (filter response, gate, compressor, limiter, bypass, stability, FFT, response curve).
+- UI: live spectrum with EQ response curve overlay.
 - WASAPI engine and UI: CI-built; hardware behaviour not yet verified.

@@ -1,5 +1,6 @@
 #include "mainwindow.hpp"
 #include "preset.hpp"
+#include "spectrumwidget.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -83,6 +84,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     gl->setColumnStretch(1, 1);
     gl->setColumnStretch(2, 1);
     root->addWidget(gBox);
+
+    // Spectrum + EQ curve.
+    spectrum_ = new SpectrumWidget(central);
+    root->addWidget(spectrum_, 1);
 
     // EQ.
     auto* eqBox = new QGroupBox("Equaliser (±12 dB)", central);
@@ -227,7 +232,9 @@ void MainWindow::settingsChanged() {
     if (loading_) return;
     for (int i = 0; i < kNumBands; ++i)
         bandLabels_[i]->setText(QString::number(bandSliders_[i]->value() / 10.0, 'f', 1));
-    engine_.chain().update(gather());
+    const Settings s = gather();
+    engine_.chain().update(s);
+    spectrum_->setSettings(s);
 }
 
 void MainWindow::resetEq() {
@@ -263,6 +270,12 @@ void MainWindow::toggleRun() {
 void MainWindow::tick() {
     inMeter_->setValue(dbToMeter(engine_.takeInputPeak()));
     outMeter_->setValue(dbToMeter(engine_.takeOutputPeak()));
+    if (engine_.running()) {
+        float tmp[4096];
+        std::size_t n;
+        while ((n = engine_.readTap(tmp, 4096)) > 0) spectrum_->push(tmp, n);
+    }
+    spectrum_->refresh();
     if (engine_.failed()) {
         const QString e = QString::fromStdString(engine_.lastError());
         engine_.stop();

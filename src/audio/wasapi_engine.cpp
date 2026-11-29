@@ -169,6 +169,7 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
 
     chain_.setSampleRate(kRate);
     ring_.clear();
+    tap_.clear();
     ResetEvent(d_->stopEvt.h);
     running_ = true;
 
@@ -177,7 +178,7 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
         ComScope c;
         MmcssScope m;
         HANDLE waits[2] = {d_->stopEvt.h, d_->capEvt.h};
-        std::vector<float> tmp;
+        std::vector<float> tmp, mono;
         while (true) {
             const DWORD w = WaitForMultipleObjects(2, waits, FALSE, 2000);
             if (w == WAIT_OBJECT_0) break;
@@ -210,6 +211,11 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
                 while (op > prev && !outPeak_.compare_exchange_weak(prev, op)) {}
 
                 ring_.write(tmp.data(), tmp.size());
+
+                mono.resize(frames);
+                for (UINT32 i = 0; i < frames; ++i)
+                    mono[i] = 0.5f * (tmp[i * kChannels] + tmp[i * kChannels + 1]);
+                tap_.write(mono.data(), mono.size());
                 h = d_->capSvc->GetNextPacketSize(&pkt);
             }
             if (FAILED(h)) {
