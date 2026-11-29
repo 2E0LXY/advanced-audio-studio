@@ -1,0 +1,25 @@
+name: Windows DSP verification
+on:
+  push:
+    branches: [main, 'chatgpt/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Upload executable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: advanced-audio-studio-win-x64-dsp-preview
+          path: build/Release/advanced-audio-studio.exe
+          if-no-files-found: error
