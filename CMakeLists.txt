@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.21)
+project(AdvancedAudioStudio VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(AAS_BUILD_TESTS "Build DSP unit tests" ON)
+option(AAS_BUILD_APP "Build the Qt6 Windows application" ON)
+
+add_library(aas_core INTERFACE)
+target_include_directories(aas_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+if(AAS_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_dsp tests/test_dsp.cpp)
+    target_link_libraries(test_dsp PRIVATE aas_core)
+    if(MSVC)
+        target_compile_options(test_dsp PRIVATE /W4)
+    else()
+        target_compile_options(test_dsp PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME dsp COMMAND test_dsp)
+endif()
+
+if(AAS_BUILD_APP AND WIN32)
+    find_package(Qt6 REQUIRED COMPONENTS Widgets)
+    set(CMAKE_AUTOMOC ON)
+    add_executable(AdvancedAudioStudio WIN32
+        src/app/main.cpp
+        src/app/mainwindow.cpp
+        src/app/mainwindow.hpp
+        src/app/preset.hpp
+        src/audio/wasapi_engine.cpp
+        src/audio/wasapi_engine.hpp
+        src/audio/ring_buffer.hpp)
+    target_link_libraries(AdvancedAudioStudio PRIVATE aas_core Qt6::Widgets
+        ole32 avrt uuid propsys)
+    target_compile_definitions(AdvancedAudioStudio PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    if(MSVC)
+        target_compile_options(AdvancedAudioStudio PRIVATE /W4 /permissive-)
+    endif()
+endif()
