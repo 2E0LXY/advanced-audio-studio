@@ -41,4 +41,4 @@ Real audio routing, device support, microphone compatibility, VST hosting and ha
 
 ## Licence
 
-Project licence decision is pending an upstream dependency review. Do not assume this repository's code is already under a specific open-source licence.
+Original Advanced Audio Studio source code is MIT-licensed (see [LICENSE](LICENSE)). Reusing third-party software, notably Equalizer APO, Peace or VST SDK components, still requires a separate compatibility/licence audit.
