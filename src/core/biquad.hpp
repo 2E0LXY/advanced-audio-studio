@@ -3,6 +3,8 @@
 #include <cmath>
 #include <numbers>
 
+#include "rt.hpp"
+
 namespace aas {
 
 enum class FilterType { Peaking, LowShelf, HighShelf, LowPass, HighPass, Notch };
@@ -12,10 +14,16 @@ struct BiquadCoeffs {
 
     static BiquadCoeffs make(FilterType type, double sampleRate, double freq,
                              double q, double gainDb) {
-        // Clamp to a stable range.
+        // Sanitise every input: non-finite or absurd values (corrupt presets, UI bugs) must never
+        // produce NaN coefficients, which would poison the filter state permanently.
+        if (!(sampleRate >= 8000.0 && sampleRate <= 768000.0)) return {};
         const double nyq = sampleRate * 0.5;
+        freq = std::isfinite(freq) ? freq : 1000.0;
         freq = freq < 10.0 ? 10.0 : (freq > nyq * 0.99 ? nyq * 0.99 : freq);
-        q = q < 0.05 ? 0.05 : q;
+        q = std::isfinite(q) ? q : 1.0;
+        q = q < 0.05 ? 0.05 : (q > 50.0 ? 50.0 : q);
+        gainDb = std::isfinite(gainDb) ? gainDb : 0.0;
+        gainDb = gainDb < -30.0 ? -30.0 : (gainDb > 30.0 ? 30.0 : gainDb);
 
         const double w0 = 2.0 * std::numbers::pi * freq / sampleRate;
         const double cw = std::cos(w0), sw = std::sin(w0);
@@ -62,7 +70,11 @@ struct BiquadCoeffs {
             a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha;
             break;
         }
-        return {b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0};
+        const BiquadCoeffs c{b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0};
+        if (!(std::isfinite(c.b0) && std::isfinite(c.b1) && std::isfinite(c.b2) &&
+              std::isfinite(c.a1) && std::isfinite(c.a2)))
+            return {};
+        return c;
     }
 
     // Magnitude response in dB at frequency f.
@@ -81,12 +93,19 @@ class Biquad {
 public:
     void setCoeffs(const BiquadCoeffs& c) { c_ = c; }
     void reset() { z1_ = z2_ = 0; }
+    bool stateFinite() const { return std::isfinite(z1_) && std::isfinite(z2_); }
 
     float process(float x) {
         const double in = x;
         const double out = c_.b0 * in + z1_;
         z1_ = c_.b1 * in - c_.a1 * out + z2_;
         z2_ = c_.b2 * in - c_.a2 * out;
+        // Self-heal: a NaN/Inf or runaway state (comparison is false for NaN) is cleared at once
+        // instead of silencing the channel until restart.
+        if (!(std::fabs(z1_) < 1e15 && std::fabs(z2_) < 1e15)) {
+            z1_ = z2_ = 0;
+            return 0.0f;
+        }
         return static_cast<float>(out);
     }
 

@@ -21,6 +21,12 @@ namespace {
 constexpr int kRate = 48000;
 constexpr int kChannels = 2;
 constexpr REFERENCE_TIME kBufferHns = 200000; // 20 ms
+// Capture scratch is allocated once, before the thread loop, so no heap allocation happens while audio runs.
+constexpr UINT32 kMaxChunkFrames = 8192;
+// Capture and render endpoints run on independent clocks, so the ring between them drifts. Latency is
+// bounded: above the high-water mark the oldest audio is dropped down to the target fill (counted).
+constexpr std::size_t kHighWaterSamples = kRate * kChannels * 60 / 1000; // 60 ms
+constexpr std::size_t kTargetSamples = kRate * kChannels * 30 / 1000;    // 30 ms
 
 WAVEFORMATEXTENSIBLE makeFormat() {
     WAVEFORMATEXTENSIBLE f{};
@@ -170,6 +176,8 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
     chain_.setSampleRate(kRate);
     ring_.clear();
     tap_.clear();
+    underruns_ = 0;
+    droppedSamples_ = 0;
     ResetEvent(d_->stopEvt.h);
     running_ = true;
 
@@ -179,6 +187,8 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
         MmcssScope m;
         HANDLE waits[2] = {d_->stopEvt.h, d_->capEvt.h};
         std::vector<float> tmp, mono;
+        tmp.resize(static_cast<size_t>(kMaxChunkFrames) * kChannels);
+        mono.resize(kMaxChunkFrames);
         while (true) {
             const DWORD w = WaitForMultipleObjects(2, waits, FALSE, 2000);
             if (w == WAIT_OBJECT_0) break;
@@ -191,31 +201,37 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
                 DWORD fl = 0;
                 h = d_->capSvc->GetBuffer(&data, &frames, &fl, nullptr, nullptr);
                 if (FAILED(h)) break;
-                tmp.resize(static_cast<size_t>(frames) * kChannels);
-                if (fl & AUDCLNT_BUFFERFLAGS_SILENT || !data)
-                    std::fill(tmp.begin(), tmp.end(), 0.0f);
-                else
-                    std::memcpy(tmp.data(), data, tmp.size() * sizeof(float));
+                // Process in bounded chunks straight from the WASAPI buffer; release it afterwards.
+                const bool silent = (fl & AUDCLNT_BUFFERFLAGS_SILENT) || !data;
+                for (UINT32 off = 0; off < frames; off += kMaxChunkFrames) {
+                    const UINT32 n = std::min(kMaxChunkFrames, frames - off);
+                    const size_t cnt = static_cast<size_t>(n) * kChannels;
+                    if (silent)
+                        std::fill(tmp.begin(), tmp.begin() + cnt, 0.0f);
+                    else
+                        std::memcpy(tmp.data(), reinterpret_cast<const float*>(data) + static_cast<size_t>(off) * kChannels,
+                                    cnt * sizeof(float));
+
+                    float ip = 0;
+                    for (size_t k = 0; k < cnt; ++k) ip = std::max(ip, std::fabs(tmp[k]));
+                    if (!std::isfinite(ip)) ip = 1.0f; // report non-finite input as full scale
+                    float prev = inPeak_.load();
+                    while (ip > prev && !inPeak_.compare_exchange_weak(prev, ip)) {}
+
+                    chain_.process(tmp.data(), n, kChannels);
+
+                    float op = 0;
+                    for (size_t k = 0; k < cnt; ++k) op = std::max(op, std::fabs(tmp[k]));
+                    prev = outPeak_.load();
+                    while (op > prev && !outPeak_.compare_exchange_weak(prev, op)) {}
+
+                    ring_.write(tmp.data(), cnt);
+
+                    for (UINT32 i = 0; i < n; ++i)
+                        mono[i] = 0.5f * (tmp[i * kChannels] + tmp[i * kChannels + 1]);
+                    tap_.write(mono.data(), n);
+                }
                 d_->capSvc->ReleaseBuffer(frames);
-
-                float ip = 0;
-                for (float v : tmp) ip = std::max(ip, std::fabs(v));
-                float prev = inPeak_.load();
-                while (ip > prev && !inPeak_.compare_exchange_weak(prev, ip)) {}
-
-                chain_.process(tmp.data(), frames, kChannels);
-
-                float op = 0;
-                for (float v : tmp) op = std::max(op, std::fabs(v));
-                prev = outPeak_.load();
-                while (op > prev && !outPeak_.compare_exchange_weak(prev, op)) {}
-
-                ring_.write(tmp.data(), tmp.size());
-
-                mono.resize(frames);
-                for (UINT32 i = 0; i < frames; ++i)
-                    mono[i] = 0.5f * (tmp[i * kChannels] + tmp[i * kChannels + 1]);
-                tap_.write(mono.data(), mono.size());
                 h = d_->capSvc->GetNextPacketSize(&pkt);
             }
             if (FAILED(h)) {
@@ -252,11 +268,20 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
             }
             const UINT32 avail = d_->renFrames - pad;
             if (avail == 0) continue;
+            // Bound latency: drop the oldest audio (whole frames only) if the ring has grown too deep.
+            const size_t queued = ring_.readable();
+            if (queued > kHighWaterSamples) {
+                const size_t drop = (queued - kTargetSamples) & ~static_cast<size_t>(kChannels - 1);
+                droppedSamples_ += static_cast<std::uint32_t>(ring_.discard(drop));
+            }
             if (FAILED(d_->renSvc->GetBuffer(avail, &data))) continue;
             float* out = reinterpret_cast<float*>(data);
             const size_t want = static_cast<size_t>(avail) * kChannels;
             const size_t got = ring_.read(out, want);
-            if (got < want) std::fill(out + got, out + want, 0.0f);
+            if (got < want) {
+                std::fill(out + got, out + want, 0.0f);
+                ++underruns_;
+            }
             d_->renSvc->ReleaseBuffer(avail, 0);
         }
     });

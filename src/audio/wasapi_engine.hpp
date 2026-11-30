@@ -7,6 +7,7 @@
 #include "ring_buffer.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <thread>
@@ -43,6 +44,11 @@ public:
     // Mono copy of the processed output for analysis. UI thread only; returns samples read.
     std::size_t readTap(float* dst, std::size_t n) { return tap_.read(dst, n); }
 
+    // Glitch statistics since start(): render callbacks that ran dry, and samples dropped to bound latency
+    // (capture/render clock drift). Non-zero values mean audible glitches are possible.
+    std::uint32_t underruns() const { return underruns_.load(); }
+    std::uint32_t droppedSamples() const { return droppedSamples_.load(); }
+
     // Set by worker threads if a device disappears or an unrecoverable error occurs.
     bool failed() const { return failed_.load(); }
     std::string lastError() const;
@@ -56,6 +62,7 @@ private:
     RingBuffer tap_{1 << 15};
     std::atomic<bool> running_{false}, failed_{false};
     std::atomic<float> inPeak_{0.0f}, outPeak_{0.0f};
+    std::atomic<std::uint32_t> underruns_{0}, droppedSamples_{0};
 };
 
 } // namespace aas

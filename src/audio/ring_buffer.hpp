@@ -8,7 +8,8 @@ namespace aas {
 
 class RingBuffer {
 public:
-    explicit RingBuffer(std::size_t capacityPow2 = 1 << 16) : buf_(capacityPow2), mask_(capacityPow2 - 1) {}
+    // Capacity must be a power of two (rounded up otherwise) so index masking is valid.
+    explicit RingBuffer(std::size_t capacity = 1 << 16) : buf_(roundUp(capacity)), mask_(buf_.size() - 1) {}
 
     std::size_t readable() const {
         return w_.load(std::memory_order_acquire) - r_.load(std::memory_order_acquire);
@@ -34,10 +35,24 @@ public:
         return n;
     }
 
+    // Consumer-side only: drop up to n buffered samples without copying; returns the number dropped.
+    std::size_t discard(std::size_t n) {
+        const std::size_t r = r_.load(std::memory_order_relaxed);
+        const std::size_t avail = w_.load(std::memory_order_acquire) - r;
+        if (n > avail) n = avail;
+        r_.store(r + n, std::memory_order_release);
+        return n;
+    }
+
     // Consumer-side only: discard everything currently buffered.
     void clear() { r_.store(w_.load(std::memory_order_acquire), std::memory_order_release); }
 
 private:
+    static std::size_t roundUp(std::size_t n) {
+        std::size_t p = 2;
+        while (p < n) p <<= 1;
+        return p;
+    }
     std::vector<float> buf_;
     std::size_t mask_;
     std::atomic<std::size_t> w_{0}, r_{0};
