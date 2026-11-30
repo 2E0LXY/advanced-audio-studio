@@ -21,5 +21,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: advanced-audio-studio-win-x64-dsp-preview
-          path: build/Release/advanced-audio-studio.exe
+          path: |
+            build/Release/advanced-audio-studio.exe
+            build/Release/aas-devices.exe
           if-no-files-found: error

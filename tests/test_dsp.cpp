@@ -1,3 +1,4 @@
+#include "audio_format.h"
 #include "dsp.h"
 #include <array>
 #include <cstdlib>
@@ -9,6 +10,13 @@
 #define CHECK(expr) do { if (!(expr)) { std::cerr << "CHECK failed: " << #expr << " at line " << __LINE__ << "\\n"; return EXIT_FAILURE; } } while(0)
 
 int main() {
+    CHECK(aas::pcm16ToFloat(-32768) == -1.0f);
+    CHECK(aas::floatToPcm16(1.0f) == 32767);
+    CHECK(aas::floatToPcm16(-2.0f) == -32768);
+    CHECK(aas::floatToPcm16(std::numeric_limits<float>::quiet_NaN()) == 0);
+    CHECK(aas::sanitiseFloat(std::numeric_limits<float>::infinity()) == 0);
+    for (int i = -32768; i <= 32767; ++i)
+        CHECK(aas::floatToPcm16(aas::pcm16ToFloat(static_cast<std::int16_t>(i))) == i);
     aas::Equalizer eq;
     CHECK(eq.configure(48000, 2));
     CHECK(!eq.configure(0, 2));
