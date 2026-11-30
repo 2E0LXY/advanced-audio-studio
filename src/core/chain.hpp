@@ -5,6 +5,7 @@
 // (try_lock only, never blocks). No allocation or locking is performed per sample.
 #include "biquad.hpp"
 #include "dynamics.hpp"
+#include "graphic_eq.hpp"
 #include "rt.hpp"
 
 #include <algorithm>
@@ -34,6 +35,11 @@ struct Settings {
     bool hpfEnabled = false;
     float hpfFreq = 80.0f;
     std::array<BandParams, kNumBands> bands = defaultBands();
+    // 31-band graphic EQ. graphicDb holds the slider targets (+/-12 dB). graphicApplied is the
+    // interaction-compensated per-filter gain, filled in by Chain::update(); callers leave it alone.
+    bool graphicEnabled = false;
+    GraphicGains graphicDb{};
+    GraphicGains graphicApplied{};
     GateParams gate;
     CompressorParams comp;
     LimiterParams limiter;
@@ -67,6 +73,10 @@ inline Settings sanitised(Settings s) {
         b.q = clampOr(b.q, 0.05f, 50.0f, db.q);
         b.gainDb = clampOr(b.gainDb, -24.0f, 24.0f, 0.0f);
     }
+    for (int i = 0; i < kGraphicBands; ++i) {
+        s.graphicDb[i] = clampOr(s.graphicDb[i], -kGraphicSliderMaxDb, kGraphicSliderMaxDb, 0.0f);
+        s.graphicApplied[i] = clampOr(s.graphicApplied[i], -kGraphicFilterMaxDb, kGraphicFilterMaxDb, 0.0f);
+    }
     s.gate.thresholdDb = clampOr(s.gate.thresholdDb, -120.0f, 0.0f, d.gate.thresholdDb);
     s.gate.attackMs = clampOr(s.gate.attackMs, 0.0f, 1000.0f, d.gate.attackMs);
     s.gate.releaseMs = clampOr(s.gate.releaseMs, 0.0f, 5000.0f, d.gate.releaseMs);
@@ -89,16 +99,24 @@ public:
 
     // UI thread. Takes effect at the next audio block.
     void setSampleRate(double sr) {
-        std::lock_guard<std::mutex> lk(m_);
-        pendingSr_ = validRate(sr);
-        dirty_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            pendingSr_ = validRate(sr);
+            dirty_.store(true, std::memory_order_release);
+        }
+        recompensate();
     }
 
     // UI thread.
     void update(const Settings& s) {
-        std::lock_guard<std::mutex> lk(m_);
-        pending_ = sanitised(s);
-        dirty_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            const GraphicGains keep = pending_.graphicApplied; // until recompensate() below finishes
+            pending_ = sanitised(s);
+            pending_.graphicApplied = keep;
+            dirty_.store(true, std::memory_order_release);
+        }
+        recompensate();
     }
 
     // Latest settings accepted from the UI (thread-safe copy).
@@ -163,6 +181,8 @@ public:
                 if (cur_.hpfEnabled) x = ch.hpf.process(x);
                 for (int b = 0; b < kNumBands; ++b)
                     if (active_[b]) x = ch.eq[b].process(x);
+                for (int b = 0; b < kGraphicBands; ++b)
+                    if (gactive_[b]) x = ch.geq[b].process(x);
                 x = ch.gate.process(x);
                 x = ch.comp.process(x);
                 x = ch.lim.process(x * outGain_);
@@ -182,10 +202,30 @@ private:
     struct Channel {
         Biquad hpf;
         std::array<Biquad, kNumBands> eq;
+        std::array<Biquad, kGraphicBands> geq;
         Gate gate;
         Compressor comp;
         Limiter lim;
     };
+
+    // UI thread. Recomputes the interaction-compensated graphic gains for the current sample rate and
+    // targets without holding the lock during the maths; retries if either changed meanwhile.
+    void recompensate() {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            GraphicGains target; double sr; bool enabled;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                target = pending_.graphicDb; sr = pendingSr_; enabled = pending_.graphicEnabled;
+            }
+            const GraphicGains comp = enabled ? compensateGraphic(target, sr) : GraphicGains{};
+            std::lock_guard<std::mutex> lk(m_);
+            if (pendingSr_ == sr && pending_.graphicDb == target && pending_.graphicEnabled == enabled) {
+                pending_.graphicApplied = comp;
+                dirty_.store(true, std::memory_order_release);
+                return;
+            }
+        }
+    }
 
     static double validRate(double sr) { return (sr >= 8000.0 && sr <= 768000.0) ? sr : 48000.0; }
 
@@ -193,6 +233,7 @@ private:
         for (auto& ch : ch_) {
             ch.hpf.reset();
             for (auto& b : ch.eq) b.reset();
+            for (auto& b : ch.geq) b.reset();
             ch.gate.reset();
             ch.comp.reset();
             ch.lim.reset();
@@ -227,6 +268,16 @@ private:
             }
             active_[b] = nowActive;
         }
+        for (int b = 0; b < kGraphicBands; ++b) {
+            const float g = s.graphicApplied[b];
+            const bool nowActive = s.graphicEnabled && graphicBandUsable(b, sr_) && std::fabs(g) > 0.01f;
+            const auto coeffs = BiquadCoeffs::make(FilterType::Peaking, sr_, kGraphicFreqs[b], kGraphicQ, g);
+            for (int c = 0; c < kMaxChannels; ++c) {
+                if (nowActive && !gactive_[b]) ch_[c].geq[b].reset();
+                ch_[c].geq[b].setCoeffs(coeffs);
+            }
+            gactive_[b] = nowActive;
+        }
         for (int c = 0; c < kMaxChannels; ++c) {
             ch_[c].hpf.setCoeffs(hp);
             ch_[c].gate.configure(s.gate, srf);
@@ -248,6 +299,7 @@ private:
     bool idle_ = false;
     std::array<Channel, kMaxChannels> ch_{};
     std::array<bool, kNumBands> active_{};
+    std::array<bool, kGraphicBands> gactive_{};
     float inGain_ = 1.0f, outGain_ = 1.0f, inTarget_ = 1.0f, outTarget_ = 1.0f;
     float gainCoeff_ = 0.004f, wet_ = 1.0f, wetStep_ = 0.002f;
 };

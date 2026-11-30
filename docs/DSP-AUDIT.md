@@ -40,3 +40,10 @@ Nothing here has been tested with a physical audio device.
 1. `main` and PR #1/#2 are two competing implementations (Qt6 10-band chain on `main`; Win32 31-band on PR #1). They conflict in `CMakeLists.txt`, `README.md`, `tests/test_dsp.cpp`, `.gitignore`. Pick one core (the audited `main` chain is the more complete) and port the 31-band bank into it.
 2. 31-band graphic EQ: use Q about 4.32 (1/3 octave) and compensate band interaction, or the sliders will not match the response.
 3. Add a graphic-EQ preamp/headroom indicator; the limiter is a safety net, not a substitute.
+
+## 31-band graphic EQ (claude/graphic-eq-31)
+
+- `src/core/graphic_eq.hpp`: 31 ISO 1/3-octave centres, peaking biquads at Q 4.318. `compensateGraphic()` solves for filter gains so the *combined* response hits the slider targets at the band centres (influence matrix inverse plus Newton refinement); `graphicPeakBoostDb()` gives the headroom indicator value.
+- `Chain` runs the bank after the parametric bands; `update()`/`setSampleRate()` recompute compensation on the control thread, never on the audio thread. Bands above 0.45 x sample rate are dropped.
+- Evidence (automated, Linux g++13, ASan/UBSan and TSan clean): all sliders +6 dB measure 6.00 dB at 1 kHz at 44.1/48/96 kHz (uncompensated: about +24 dB); mixed profile centre error 0.003 dB; alternating +/-12 dB error 0.02 dB with filter gains up to 20.2 dB (clamp is 24 dB).
+- Not covered: response between centres (graph interpolation), phase, any device or WASAPI behaviour, Qt UI (sliders not yet wired; presets store `graphic31`/`graphicEnabled`).

@@ -27,6 +27,10 @@ inline QJsonObject toJson(const Settings& s) {
         bands.append(bo);
     }
     o["bands"] = bands;
+    o["graphicEnabled"] = s.graphicEnabled;
+    QJsonArray graphic;
+    for (float v : s.graphicDb) graphic.append(v);
+    o["graphic31"] = graphic; // slider targets in dB; compensated filter gains are derived, not stored
     QJsonObject g;
     g["enabled"] = s.gate.enabled;
     g["thresholdDb"] = s.gate.thresholdDb;
@@ -74,6 +78,9 @@ inline Settings fromJson(const QJsonObject& o) {
         bp.gainDb = f(bo, "gainDb", bp.gainDb);
         bp.enabled = b(bo, "enabled", bp.enabled);
     }
+    s.graphicEnabled = b(o, "graphicEnabled", s.graphicEnabled);
+    const QJsonArray graphic = o["graphic31"].toArray();
+    for (int i = 0; i < kGraphicBands && i < graphic.size(); ++i) s.graphicDb[i] = static_cast<float>(graphic[i].toDouble(0.0));
     const QJsonObject g = o["gate"].toObject();
     s.gate.enabled = b(g, "enabled", s.gate.enabled);
     s.gate.thresholdDb = f(g, "thresholdDb", s.gate.thresholdDb);
