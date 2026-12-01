@@ -14,12 +14,14 @@ inline float timeToCoeff(float ms, float sr) {
 }
 
 // Envelope follower with separate attack/release.
+// Every processor separates its Cfg (parameters plus derived coefficients, built on the control
+// thread by make()) from its running state, so the audio thread only ever copies a ready Cfg.
 class Envelope {
 public:
-    void configure(float attackMs, float releaseMs, float sr) {
-        a_ = timeToCoeff(attackMs, sr);
-        r_ = timeToCoeff(releaseMs, sr);
-    }
+    struct Cfg { float a = 0, r = 0; };
+    static Cfg make(float attackMs, float releaseMs, float sr) { return {timeToCoeff(attackMs, sr), timeToCoeff(releaseMs, sr)}; }
+    void setCfg(const Cfg& c) { a_ = c.a; r_ = c.r; }
+    void configure(float attackMs, float releaseMs, float sr) { setCfg(make(attackMs, releaseMs, sr)); }
     float process(float x) {
         const float in = std::fabs(x);
         const float c = in > env_ ? a_ : r_;
@@ -42,16 +44,18 @@ struct GateParams {
 
 class Gate {
 public:
-    void configure(const GateParams& p, float sr) {
-        p_ = p;
-        det_.configure(1.0f, 40.0f, sr);
-        smooth_a_ = timeToCoeff(p.attackMs, sr);
-        smooth_r_ = timeToCoeff(p.releaseMs, sr);
+    struct Cfg {
+        GateParams p; Envelope::Cfg det; float smoothA = 0, smoothR = 0, rangeLin = 1.0f;
+    };
+    static Cfg make(const GateParams& p, float sr) {
+        return {p, Envelope::make(1.0f, 40.0f, sr), timeToCoeff(p.attackMs, sr), timeToCoeff(p.releaseMs, sr), dbToLin(p.rangeDb)};
     }
+    void setCfg(const Cfg& c) { p_ = c.p; det_.setCfg(c.det); smooth_a_ = c.smoothA; smooth_r_ = c.smoothR; range_ = c.rangeLin; }
+    void configure(const GateParams& p, float sr) { setCfg(make(p, sr)); }
     float process(float x) {
         if (!p_.enabled) return x;
         const float lvl = linToDb(det_.process(x));
-        const float target = lvl >= p_.thresholdDb ? 1.0f : dbToLin(p_.rangeDb);
+        const float target = lvl >= p_.thresholdDb ? 1.0f : range_;
         const float c = target > gain_ ? smooth_a_ : smooth_r_;
         gain_ = target + c * (gain_ - target);
         return x * gain_;
@@ -61,7 +65,7 @@ public:
 private:
     GateParams p_;
     Envelope det_;
-    float smooth_a_ = 0, smooth_r_ = 0, gain_ = 1.0f;
+    float smooth_a_ = 0, smooth_r_ = 0, range_ = 1.0f, gain_ = 1.0f;
 };
 
 struct CompressorParams {
@@ -75,11 +79,10 @@ struct CompressorParams {
 
 class Compressor {
 public:
-    void configure(const CompressorParams& p, float sr) {
-        p_ = p;
-        env_.configure(p.attackMs, p.releaseMs, sr);
-        makeup_ = dbToLin(p.makeupDb);
-    }
+    struct Cfg { CompressorParams p; Envelope::Cfg env; float makeup = 1.0f; };
+    static Cfg make(const CompressorParams& p, float sr) { return {p, Envelope::make(p.attackMs, p.releaseMs, sr), dbToLin(p.makeupDb)}; }
+    void setCfg(const Cfg& c) { p_ = c.p; env_.setCfg(c.env); makeup_ = c.makeup; }
+    void configure(const CompressorParams& p, float sr) { setCfg(make(p, sr)); }
     float process(float x) {
         if (!p_.enabled) return x;
         const float lvl = linToDb(env_.process(x));
@@ -107,11 +110,10 @@ struct LimiterParams {
 // Instant-attack gain-reduction limiter with a hard clamp as a safety net.
 class Limiter {
 public:
-    void configure(const LimiterParams& p, float sr) {
-        p_ = p;
-        ceil_ = dbToLin(p.ceilingDb);
-        rel_ = timeToCoeff(p.releaseMs, sr);
-    }
+    struct Cfg { LimiterParams p; float ceil = 0.89f, rel = 0; };
+    static Cfg make(const LimiterParams& p, float sr) { return {p, dbToLin(p.ceilingDb), timeToCoeff(p.releaseMs, sr)}; }
+    void setCfg(const Cfg& c) { p_ = c.p; ceil_ = c.ceil; rel_ = c.rel; }
+    void configure(const LimiterParams& p, float sr) { setCfg(make(p, sr)); }
     float process(float x) {
         if (!p_.enabled) return x;
         const float peak = std::fabs(x);

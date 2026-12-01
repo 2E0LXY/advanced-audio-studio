@@ -1,8 +1,13 @@
 #pragma once
-// Processing chain: input gain -> HPF -> EQ bands -> gate -> compressor -> limiter -> output gain.
-// Parameter updates are published via a mutex-protected snapshot plus an atomic dirty flag: the UI
-// thread writes a full, sanitised Settings snapshot; the audio thread applies it at block start
-// (try_lock only, never blocks). No allocation or locking is performed per sample.
+// Processing chain: input gain -> HPF -> EQ bands -> 31-band graphic EQ -> gate -> compressor ->
+// limiter -> output gain. Processes the first kMaxChannels (2) channels; any further channels are
+// passed through (sanitised) untouched.
+//
+// Threading: the control side (update, setSampleRate) builds a complete immutable Plan - sanitised
+// settings, sample rate, graphic-EQ compensation, every filter coefficient and every dynamics
+// coefficient - and hands it to the audio thread through a lock-free triple buffer. The audio
+// thread never takes a lock, never allocates and never evaluates trig/pow for coefficients: at
+// block start it adopts the newest Plan and glides the filters to it over ~20 ms.
 #include "biquad.hpp"
 #include "dynamics.hpp"
 #include "graphic_eq.hpp"
@@ -13,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <mutex>
+#include <cstdint>
 #include <vector>
 
 namespace aas {
@@ -91,66 +97,67 @@ inline Settings sanitised(Settings s) {
     return s;
 }
 
+// Everything the audio thread needs for one configuration. Built on the control thread, immutable
+// once published. Fixed-size (no heap) so it can live in the triple buffer.
+struct Plan {
+    Settings s{};
+    double sr = 48000.0;
+    std::uint64_t generation = 0;
+    BiquadCoeffs hpf{};
+    std::array<BiquadCoeffs, kNumBands> eq{};
+    std::array<BiquadCoeffs, kGraphicBands> geq{};
+    float inTarget = 1.0f, outTarget = 1.0f, gainCoeff = 0.004f, wetStep = 0.002f;
+    int rampSamples = 240;
+    Gate::Cfg gate{};
+    Compressor::Cfg comp{};
+    Limiter::Cfg lim{};
+};
+
 class Chain {
 public:
-    explicit Chain(double sampleRate = 48000.0) : pendingSr_(validRate(sampleRate)) {
-        dirty_.store(true, std::memory_order_release); // defaults are applied by the first process()
+    explicit Chain(double sampleRate = 48000.0) : sr_(validRate(sampleRate)) {
+        pending_ = sanitised(Settings{});
+        buildAndPublish(true); // the first Plan is installed directly: no handoff, no waiting
     }
 
-    // UI thread. Takes effect at the next audio block.
+    // Control thread(s). Takes effect at the next audio block, as one coherent generation.
     void setSampleRate(double sr) {
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            pendingSr_ = validRate(sr);
-            dirty_.store(true, std::memory_order_release);
-        }
-        recompensate();
+        std::lock_guard<std::mutex> lk(ctl_);
+        sr_ = validRate(sr);
+        buildAndPublish(false);
     }
 
-    // UI thread.
     void update(const Settings& s) {
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            const GraphicGains keep = pending_.graphicApplied; // until recompensate() below finishes
-            pending_ = sanitised(s);
-            pending_.graphicApplied = keep;
-            dirty_.store(true, std::memory_order_release);
-        }
-        recompensate();
+        std::lock_guard<std::mutex> lk(ctl_);
+        pending_ = sanitised(s);
+        buildAndPublish(false);
     }
 
-    // Latest settings accepted from the UI (thread-safe copy).
+    // Latest settings accepted from the control side, including the compensated graphic gains.
     Settings pendingSettings() const {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<std::mutex> lk(ctl_);
         return pending_;
     }
 
-    // Audio thread. Interleaved float buffer holding `channels` channels. The first kMaxChannels
-    // channels are processed; any further channels are passed through untouched.
+    // Number of channels that receive EQ/dynamics; further channels pass through.
+    static constexpr int processedChannels() { return kMaxChannels; }
+
+    // Audio thread. Interleaved float buffer holding `channels` channels.
     void process(float* buf, std::size_t frames, int channels) {
         if (!buf || channels < 1 || frames == 0) return;
         const ScopedDenormalGuard denormals;
 
-        if (!primed_) {
-            // First block only: take the lock (held for microseconds by the UI) so defaults or the
-            // initial settings are always in place before any audio is processed.
-            std::lock_guard<std::mutex> lk(m_);
-            dirty_.store(false, std::memory_order_release);
-            apply(pending_, pendingSr_);
-        } else if (dirty_.exchange(false, std::memory_order_acq_rel)) {
-            if (m_.try_lock()) {
-                const Settings s = pending_;
-                const double sr = pendingSr_;
-                m_.unlock();
-                apply(s, sr);
-            } else {
-                dirty_.store(true, std::memory_order_release); // retry next block
-            }
+        // Adopt the newest published Plan, if any (two atomic operations, wait-free).
+        if (mid_.load(std::memory_order_acquire) & kDirty) {
+            const int old = mid_.exchange(front_, std::memory_order_acq_rel);
+            front_ = old & 3;
         }
+        const Plan& plan = slots_[front_];
+        if (plan.generation != applied_) applyPlan(plan);
 
         const std::size_t stride = static_cast<std::size_t>(channels);
         const int nproc = std::min(channels, kMaxChannels);
-        const bool wantWet = !cur_.bypass;
+        const bool wantWet = !plan.s.bypass;
 
         // Fully bypassed: bit-exact passthrough of finite samples (non-finite becomes silence).
         if (!wantWet && wet_ <= 0.0f) {
@@ -178,11 +185,11 @@ public:
                 auto& ch = ch_[c];
                 const float dry = sanitise(s);
                 float x = dry * inGain_;
-                if (cur_.hpfEnabled) x = ch.hpf.process(x);
+                if (!ch.hpf.idle()) x = ch.hpf.process(x);
                 for (int b = 0; b < kNumBands; ++b)
-                    if (active_[b]) x = ch.eq[b].process(x);
+                    if (!ch.eq[b].idle()) x = ch.eq[b].process(x);
                 for (int b = 0; b < kGraphicBands; ++b)
-                    if (gactive_[b]) x = ch.geq[b].process(x);
+                    if (!ch.geq[b].idle()) x = ch.geq[b].process(x);
                 x = ch.gate.process(x);
                 x = ch.comp.process(x);
                 x = ch.lim.process(x * outGain_);
@@ -195,10 +202,16 @@ public:
         if (!wantWet && wet_ <= 0.0f) idle_ = true;
     }
 
-    // Settings currently applied by the audio thread. Audio thread (or tests) only.
-    const Settings& current() const { return cur_; }
+    // Settings of the Plan the audio thread is using. Audio thread (or tests, between blocks) only.
+    const Settings& current() const { return slots_[front_].s; }
+    const Plan& currentPlan() const { return slots_[front_]; }
+
+    // Test hook: simulates a stalled control thread. process() must keep working while held.
+    std::unique_lock<std::mutex> lockControlForTest() { return std::unique_lock<std::mutex>(ctl_); }
 
 private:
+    static constexpr int kDirty = 4;
+
     struct Channel {
         Biquad hpf;
         std::array<Biquad, kNumBands> eq;
@@ -208,26 +221,62 @@ private:
         Limiter lim;
     };
 
-    // UI thread. Recomputes the interaction-compensated graphic gains for the current sample rate and
-    // targets without holding the lock during the maths; retries if either changed meanwhile.
-    void recompensate() {
-        for (int attempt = 0; attempt < 4; ++attempt) {
-            GraphicGains target; double sr; bool enabled;
-            {
-                std::lock_guard<std::mutex> lk(m_);
-                target = pending_.graphicDb; sr = pendingSr_; enabled = pending_.graphicEnabled;
+    static double validRate(double sr) { return (sr >= 8000.0 && sr <= 768000.0) ? sr : 48000.0; }
+
+    // Control thread, ctl_ held (or constructor). Builds a complete Plan for pending_/sr_ and
+    // publishes it. All trig/pow/exp work happens here.
+    void buildAndPublish(bool first) {
+        Plan& p = slots_[first ? front_ : back_];
+        p.s = pending_;
+        p.sr = sr_;
+        p.generation = ++generation_;
+
+        // Graphic-EQ compensation depends only on (targets, sample rate): cache it, because a slider
+        // drag changes other settings far more often than the bank.
+        if (p.s.graphicEnabled) {
+            if (!compValid_ || compSr_ != sr_ || compTarget_ != p.s.graphicDb) {
+                compCache_ = compensateGraphic(p.s.graphicDb, sr_);
+                compSr_ = sr_; compTarget_ = p.s.graphicDb; compValid_ = true;
             }
-            const GraphicGains comp = enabled ? compensateGraphic(target, sr) : GraphicGains{};
-            std::lock_guard<std::mutex> lk(m_);
-            if (pendingSr_ == sr && pending_.graphicDb == target && pending_.graphicEnabled == enabled) {
-                pending_.graphicApplied = comp;
-                dirty_.store(true, std::memory_order_release);
-                return;
-            }
+            p.s.graphicApplied = compCache_;
+        } else {
+            p.s.graphicApplied = GraphicGains{};
+        }
+        pending_.graphicApplied = p.s.graphicApplied;
+
+        const float srf = static_cast<float>(sr_);
+        p.inTarget = dbToLin(p.s.inputGainDb);
+        p.outTarget = dbToLin(p.s.outputGainDb);
+        p.gainCoeff = 1.0f - std::exp(-1.0f / (0.005f * srf));   // ~5 ms time constant
+        p.wetStep = 1.0f / (0.010f * srf);                        // 10 ms bypass crossfade
+        p.rampSamples = std::max(1, static_cast<int>(0.020 * sr_)); // 20 ms coefficient glide
+
+        p.hpf = p.s.hpfEnabled ? BiquadCoeffs::make(FilterType::HighPass, sr_, p.s.hpfFreq, 0.7071, 0.0)
+                               : BiquadCoeffs{};
+        for (int b = 0; b < kNumBands; ++b) {
+            const auto& bp = p.s.bands[b];
+            const bool gainType = bp.type == FilterType::Peaking || bp.type == FilterType::LowShelf ||
+                                  bp.type == FilterType::HighShelf;
+            const bool active = bp.enabled && (!gainType || std::fabs(bp.gainDb) > 0.01f);
+            p.eq[b] = active ? BiquadCoeffs::make(bp.type, sr_, bp.freq, bp.q, bp.gainDb) : BiquadCoeffs{};
+        }
+        for (int b = 0; b < kGraphicBands; ++b) {
+            const float g = p.s.graphicApplied[b];
+            const bool active = p.s.graphicEnabled && graphicBandUsable(b, sr_) && std::fabs(g) > 0.01f;
+            p.geq[b] = active ? BiquadCoeffs::make(FilterType::Peaking, sr_, kGraphicFreqs[b], kGraphicQ, g)
+                              : BiquadCoeffs{};
+        }
+        p.gate = Gate::make(p.s.gate, srf);
+        p.comp = Compressor::make(p.s.comp, srf);
+        p.lim = Limiter::make(p.s.limiter, srf);
+
+        if (!first) {
+            // Triple-buffer publish: the new Plan becomes the middle slot, flagged dirty; the
+            // previous middle slot (possibly never consumed) becomes our next back buffer.
+            const int old = mid_.exchange(back_ | kDirty, std::memory_order_acq_rel);
+            back_ = old & 3;
         }
     }
-
-    static double validRate(double sr) { return (sr >= 8000.0 && sr <= 768000.0) ? sr : 48000.0; }
 
     void resetStates() {
         for (auto& ch : ch_) {
@@ -240,66 +289,52 @@ private:
         }
     }
 
-    void apply(const Settings& s, double sr) {
-        sr_ = sr;
-        cur_ = s;
-        const float srf = static_cast<float>(sr_);
-        inTarget_ = dbToLin(s.inputGainDb);
-        outTarget_ = dbToLin(s.outputGainDb);
-        gainCoeff_ = 1.0f - std::exp(-1.0f / (0.005f * srf));    // ~5 ms time constant
-        wetStep_ = 1.0f / (0.010f * srf);                         // 10 ms bypass crossfade
-        if (!primed_) {                                           // first block: no ramp from defaults
+    // Audio thread. Arithmetic only: copies prepared values and starts coefficient glides.
+    void applyPlan(const Plan& p) {
+        const bool firstPlan = !primed_;
+        applied_ = p.generation;
+        inTarget_ = p.inTarget;
+        outTarget_ = p.outTarget;
+        gainCoeff_ = p.gainCoeff;
+        wetStep_ = p.wetStep;
+        if (firstPlan) {                       // first block: no ramp from defaults
             inGain_ = inTarget_;
             outGain_ = outTarget_;
-            wet_ = s.bypass ? 0.0f : 1.0f;
-            idle_ = s.bypass;
+            wet_ = p.s.bypass ? 0.0f : 1.0f;
+            idle_ = p.s.bypass;
             primed_ = true;
         }
-        const auto hp = BiquadCoeffs::make(FilterType::HighPass, sr_, s.hpfFreq, 0.7071, 0.0);
-        for (int b = 0; b < kNumBands; ++b) {
-            const auto& bp = s.bands[b];
-            const bool gainType = bp.type == FilterType::Peaking || bp.type == FilterType::LowShelf ||
-                                  bp.type == FilterType::HighShelf;
-            const bool nowActive = bp.enabled && (!gainType || std::fabs(bp.gainDb) > 0.01f);
-            const auto coeffs = BiquadCoeffs::make(bp.type, sr_, bp.freq, bp.q, bp.gainDb);
-            for (int c = 0; c < kMaxChannels; ++c) {
-                if (nowActive && !active_[b]) ch_[c].eq[b].reset(); // stale state from before
-                ch_[c].eq[b].setCoeffs(coeffs);
-            }
-            active_[b] = nowActive;
-        }
-        for (int b = 0; b < kGraphicBands; ++b) {
-            const float g = s.graphicApplied[b];
-            const bool nowActive = s.graphicEnabled && graphicBandUsable(b, sr_) && std::fabs(g) > 0.01f;
-            const auto coeffs = BiquadCoeffs::make(FilterType::Peaking, sr_, kGraphicFreqs[b], kGraphicQ, g);
-            for (int c = 0; c < kMaxChannels; ++c) {
-                if (nowActive && !gactive_[b]) ch_[c].geq[b].reset();
-                ch_[c].geq[b].setCoeffs(coeffs);
-            }
-            gactive_[b] = nowActive;
-        }
-        for (int c = 0; c < kMaxChannels; ++c) {
-            ch_[c].hpf.setCoeffs(hp);
-            ch_[c].gate.configure(s.gate, srf);
-            ch_[c].comp.configure(s.comp, srf);
-            ch_[c].lim.configure(s.limiter, srf);
+        const int n = firstPlan ? 0 : p.rampSamples;
+        for (auto& ch : ch_) {
+            ch.hpf.rampTo(p.hpf, n);
+            for (int b = 0; b < kNumBands; ++b) ch.eq[b].rampTo(p.eq[b], n);
+            for (int b = 0; b < kGraphicBands; ++b) ch.geq[b].rampTo(p.geq[b], n);
+            ch.gate.setCfg(p.gate);
+            ch.comp.setCfg(p.comp);
+            ch.lim.setCfg(p.lim);
         }
     }
 
-    // Written by the UI thread under m_.
-    mutable std::mutex m_;
+    // ---- control side (guarded by ctl_) ----
+    mutable std::mutex ctl_;
     Settings pending_{};
-    double pendingSr_;
-    std::atomic<bool> dirty_{false};
+    double sr_;
+    std::uint64_t generation_ = 0;
+    GraphicGains compCache_{}, compTarget_{};
+    double compSr_ = 0;
+    bool compValid_ = false;
+    int back_ = 0;
 
-    // Owned by the audio thread.
-    double sr_ = 48000.0;
-    Settings cur_{};
+    // ---- triple buffer ----
+    std::array<Plan, 3> slots_{};
+    std::atomic<int> mid_{1};   // index of the middle slot, plus kDirty when it holds an unread Plan
+    int front_ = 2;             // owned by the audio thread
+
+    // ---- audio thread only ----
+    std::uint64_t applied_ = 0;
     bool primed_ = false;
     bool idle_ = false;
     std::array<Channel, kMaxChannels> ch_{};
-    std::array<bool, kNumBands> active_{};
-    std::array<bool, kGraphicBands> gactive_{};
     float inGain_ = 1.0f, outGain_ = 1.0f, inTarget_ = 1.0f, outTarget_ = 1.0f;
     float gainCoeff_ = 0.004f, wet_ = 1.0f, wetStep_ = 0.002f;
 };

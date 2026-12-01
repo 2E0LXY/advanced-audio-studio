@@ -1,0 +1,165 @@
+// Real-time safety of Chain: coherent generations, no blocking, no allocation, low sample rates.
+// Automated tests only; no audio hardware involved.
+#include "../src/core/chain.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
+#include <new>
+#include <thread>
+#include <vector>
+
+using namespace aas;
+
+static int failures = 0;
+#define CHECK(cond, msg)                                                           \
+    do {                                                                           \
+        if (!(cond)) { std::printf("FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); ++failures; } \
+        else std::printf("ok:   %s\n", msg);                                       \
+    } while (0)
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete" // false positive with replaced operator new/delete
+#endif
+// ---- allocation counter: counts only allocations made by a thread that set g_track ----
+static thread_local bool g_track = false;
+static std::atomic<long> g_allocs{0};
+void* operator new(std::size_t n) {
+    if (g_track) g_allocs.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+static Settings withGraphic(float v, float peqDb) {
+    Settings s;
+    s.graphicEnabled = true;
+    s.graphicDb.fill(v);
+    s.bands[5].gainDb = peqDb;
+    return s;
+}
+
+int main() {
+    // 1. First block never waits for the control side.
+    {
+        Chain c(48000.0);
+        auto stall = c.lockControlForTest(); // simulates a UI thread stuck inside update()
+        auto fut = std::async(std::launch::async, [&] {
+            std::vector<float> v(480, 0.1f);
+            for (int i = 0; i < 200; ++i) c.process(v.data(), v.size(), 1);
+            return true;
+        });
+        const bool done = fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        CHECK(done, "process() completes while the control side is stalled");
+        stall.unlock();
+        if (done) fut.get(); else fut.wait();
+    }
+
+    // 2. No heap allocation on the audio thread, even while the control side keeps publishing.
+    {
+        Chain c(48000.0);
+        std::atomic<bool> stop{false};
+        std::thread ctl([&] {
+            int k = 0;
+            while (!stop.load()) {
+                c.update(withGraphic(static_cast<float>((k % 13) - 6), static_cast<float>((k % 7) - 3)));
+                if (k % 50 == 0) c.setSampleRate((k / 50) % 2 ? 44100.0 : 96000.0);
+                ++k;
+            }
+        });
+        std::vector<float> v(256);
+        for (std::size_t i = 0; i < v.size(); ++i) v[i] = 0.2f * static_cast<float>(std::sin(0.05 * static_cast<double>(i)));
+        c.process(v.data(), v.size() / 2, 2); // prime
+        g_allocs = 0; g_track = true;
+        for (int i = 0; i < 3000; ++i) c.process(v.data(), v.size() / 2, 2);
+        g_track = false;
+        stop = true; ctl.join();
+        char m[96]; std::snprintf(m, sizeof m, "audio thread made %ld heap allocations in 3000 blocks", g_allocs.load());
+        CHECK(g_allocs.load() == 0, m);
+    }
+
+    // 3. Coherent generations: whatever the audio thread holds, rate, targets and compensation
+    //    belong together, and every coefficient matches that rate.
+    {
+        const double rates[2] = {44100.0, 96000.0};
+        GraphicGains t[2]; t[0].fill(6.0f); for (int i = 0; i < kGraphicBands; ++i) t[1][i] = (i % 3) ? 3.0f : -5.0f;
+        GraphicGains expect[2][2];
+        for (int r = 0; r < 2; ++r) for (int k = 0; k < 2; ++k) expect[r][k] = compensateGraphic(t[k], rates[r]);
+
+        Chain c(rates[0]);
+        std::atomic<bool> stop{false};
+        std::thread ctl([&] {
+            unsigned x = 12345;
+            while (!stop.load()) {
+                x = x * 1664525u + 1013904223u;
+                if (x & 0x100) c.setSampleRate(rates[(x >> 9) & 1]);
+                else { Settings s; s.graphicEnabled = true; s.graphicDb = t[(x >> 9) & 1]; c.update(s); }
+            }
+        });
+        std::vector<float> v(128, 0.05f);
+        long checked = 0, bad = 0, nonFinite = 0;
+        std::uint64_t lastGen = 0;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < end) {
+            c.process(v.data(), v.size(), 1);
+            for (float f : v) if (!std::isfinite(f)) ++nonFinite;
+            const Plan& p = c.currentPlan();
+            if (p.generation == lastGen || p.generation == 1) continue; // 1 = construction defaults
+            lastGen = p.generation; ++checked;
+            int r = p.sr == rates[0] ? 0 : (p.sr == rates[1] ? 1 : -1);
+            if (r < 0) { ++bad; continue; }
+            // targets are one of the two published sets, and compensation was solved for this rate
+            const bool defaults = !p.s.graphicEnabled && p.s.graphicDb == GraphicGains{}; // setSampleRate before any update()
+            int k = p.s.graphicDb == t[0] ? 0 : (p.s.graphicDb == t[1] ? 1 : -1);
+            if (defaults) { if (p.s.graphicApplied != GraphicGains{}) ++bad; continue; }
+            if (k < 0 || p.s.graphicApplied != expect[r][k]) { ++bad; continue; }
+            for (int b = 0; b < kGraphicBands; ++b) {
+                const bool active = graphicBandUsable(b, p.sr) && std::fabs(p.s.graphicApplied[b]) > 0.01f;
+                const auto want = active ? BiquadCoeffs::make(FilterType::Peaking, p.sr, kGraphicFreqs[b], kGraphicQ, p.s.graphicApplied[b]) : BiquadCoeffs{};
+                if (p.geq[b].b0 != want.b0 || p.geq[b].a1 != want.a1 || p.geq[b].a2 != want.a2) { ++bad; break; }
+            }
+        }
+        stop = true; ctl.join();
+        char m[128];
+        std::snprintf(m, sizeof m, "%ld generations adopted, %ld inconsistent", checked, bad);
+        CHECK(checked > 20 && bad == 0, m);
+        CHECK(nonFinite == 0, "output stays finite under concurrent updates");
+    }
+
+    // 4. Every sample rate from 8 kHz to 768 kHz: finite output, bands near Nyquist dropped.
+    for (double sr : {8000.0, 11025.0, 16000.0, 22050.0, 44100.0, 48000.0, 96000.0, 192000.0, 384000.0, 768000.0}) {
+        Chain c(sr);
+        Settings s = withGraphic(6.0f, 6.0f); s.hpfEnabled = true;
+        c.update(s);
+        std::vector<float> v(static_cast<std::size_t>(sr / 10));
+        unsigned x = 1; for (auto& f : v) { x = x * 1664525u + 1013904223u; f = (static_cast<float>(x >> 8) / 8388608.0f - 1.0f) * 0.2f; }
+        c.process(v.data(), v.size(), 1);
+        bool finite = true; for (float f : v) if (!std::isfinite(f)) finite = false;
+        bool dropped = true;
+        for (int b = 0; b < kGraphicBands; ++b) if (!graphicBandUsable(b, sr) && !c.currentPlan().geq[b].isIdentity()) dropped = false;
+        char m[96]; std::snprintf(m, sizeof m, "%.0f Hz: finite output, unusable graphic bands dropped", sr);
+        CHECK(finite && dropped, m);
+    }
+
+    // 5. Multichannel contract.
+    {
+        CHECK(Chain::processedChannels() == 2, "Chain advertises stereo processing");
+        Chain c(48000.0);
+        Settings s; s.bands[5].gainDb = 12.0f; c.update(s);
+        std::vector<float> v(480 * 4);
+        for (std::size_t i = 0; i < v.size(); ++i) v[i] = (i % 4 >= 2) ? 0.3f : 0.0f;
+        v[2] = std::numeric_limits<float>::quiet_NaN(); // channel 2 holds a NaN
+        c.process(v.data(), 480, 4);
+        bool pass = true, fin = true;
+        for (std::size_t i = 1; i < 480; ++i) { if (v[i * 4 + 3] != 0.3f || v[i * 4 + 2] != 0.3f) pass = false; }
+        for (float f : v) if (!std::isfinite(f)) fin = false;
+        CHECK(pass && fin, "channels beyond the first two pass through untouched and sanitised");
+    }
+
+    std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}

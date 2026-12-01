@@ -115,8 +115,10 @@ inline GraphicGains compensateGraphic(const GraphicGains& target, double sampleR
     return out;
 }
 
-// Largest boost (dB, >= 0) the bank applies anywhere in 20 Hz - 20 kHz. Use it for a headroom
-// indicator: lowering the preamp by this much guarantees the EQ cannot clip a full-scale input.
+// Largest steady-state boost (dB, >= 0) of the bank's magnitude response, sampled on a 2 % frequency
+// grid from 20 Hz to 20 kHz. It is an indicator, NOT a clipping guarantee: a broadband or
+// transient signal can peak higher than any single-frequency gain, the parametric bands are not
+// included, and phase shifts change waveform peaks. True-peak protection is a separate task.
 inline double graphicPeakBoostDb(const GraphicGains& filterDb, double sampleRate) {
     double peak = 0;
     for (double f = 20.0; f <= 20000.0 && f < 0.5 * sampleRate; f *= 1.02)

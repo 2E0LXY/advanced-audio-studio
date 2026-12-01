@@ -77,6 +77,8 @@ struct BiquadCoeffs {
         return c;
     }
 
+    bool isIdentity() const { return b0 == 1 && b1 == 0 && b2 == 0 && a1 == 0 && a2 == 0; }
+
     // Magnitude response in dB at frequency f.
     double magnitudeDb(double f, double sampleRate) const {
         const double w = 2.0 * std::numbers::pi * f / sampleRate;
@@ -91,11 +93,31 @@ struct BiquadCoeffs {
 
 class Biquad {
 public:
-    void setCoeffs(const BiquadCoeffs& c) { c_ = c; }
+    // Immediate change (use only when the filter is silent or for tests).
+    void setCoeffs(const BiquadCoeffs& c) { c_ = c; target_ = c; remaining_ = 0; identity_ = c.isIdentity(); }
+
+    // Glide linearly to `t` over `samples` samples. The stability triangle of (a1, a2) is convex, so
+    // every intermediate set of coefficients is stable when both end points are. Plain arithmetic
+    // only: safe on the audio thread. A filter that is idle (identity) starts from a cleared state.
+    void rampTo(const BiquadCoeffs& t, int samples) {
+        if (identity_ && remaining_ == 0) { if (t.isIdentity()) return; z1_ = z2_ = 0; }
+        target_ = t;
+        identity_ = false; // processing is needed until a ramp to identity has finished
+        if (samples <= 1) { c_ = t; remaining_ = 0; identity_ = t.isIdentity(); return; }
+        const double k = 1.0 / samples;
+        d_ = {(t.b0 - c_.b0) * k, (t.b1 - c_.b1) * k, (t.b2 - c_.b2) * k, (t.a1 - c_.a1) * k, (t.a2 - c_.a2) * k};
+        remaining_ = samples;
+    }
+    // True when the filter is exactly identity and not moving: the caller may skip process().
+    bool idle() const { return identity_ && remaining_ == 0; }
     void reset() { z1_ = z2_ = 0; }
     bool stateFinite() const { return std::isfinite(z1_) && std::isfinite(z2_); }
 
     float process(float x) {
+        if (remaining_ > 0) {
+            c_.b0 += d_.b0; c_.b1 += d_.b1; c_.b2 += d_.b2; c_.a1 += d_.a1; c_.a2 += d_.a2;
+            if (--remaining_ == 0) { c_ = target_; identity_ = c_.isIdentity(); }
+        }
         const double in = x;
         const double out = c_.b0 * in + z1_;
         z1_ = c_.b1 * in - c_.a1 * out + z2_;
@@ -110,7 +132,9 @@ public:
     }
 
 private:
-    BiquadCoeffs c_{};
+    BiquadCoeffs c_{}, target_{}, d_{0, 0, 0, 0, 0};
+    int remaining_ = 0;
+    bool identity_ = true;
     double z1_ = 0, z2_ = 0;
 };
 
