@@ -49,6 +49,25 @@ int main() {
         std::printf("      loud steady pure sine %s (documented limitation)\n", e ? "triggers" : "does not trigger");
     }
 
+    {   // Opposite-polarity howl: the (L+R)/2 mono tap is silent, per-channel analysis still detects it.
+        auto howl = [&](int n) { const double env = std::min(1.0, 0.002 * std::exp(n / 6000.0)); return 0.5 * env * std::sin(2 * pi * 2000.0 * n / 48000.0); };
+        auto mono = run([&](int n) { return float(0.5 * (howl(n) + -howl(n))); }, 400);
+        auto left = run([&](int n) { return float(howl(n)); }, 400);
+        auto right = run([&](int n) { return float(-howl(n)); }, 400);
+        CHECK(!mono.has_value(), "anti-phase howl cancels in the mono downmix (why the guard analyses channels separately)");
+        CHECK(left.has_value() && right.has_value(), "anti-phase howl is detected on each channel separately");
+    }
+    {   // suppress(): a sibling detector firing starts a quiet period
+        SpectrumAnalyser a(4096, 48000.0); FeedbackDetector d; std::vector<float> b(480); bool fired = false;
+        d.suppress(2.0);
+        for (int i = 0; i < 150 && !fired; ++i) {   // 1.5 s of loud pure tone, inside the 2 s suppression
+            for (int j = 0; j < 480; ++j) b[std::size_t(j)] = float(0.5 * std::sin(2 * pi * 2000.0 * (i * 480 + j) / 48000.0));
+            a.push(b.data(), b.size()); a.compute(0.0f);
+            fired = d.update(a, 0.01).has_value();
+        }
+        CHECK(!fired, "suppress() blocks detection for its duration");
+    }
+
     // applyFeedbackCut
     {
         GraphicGains g{}; g.fill(0);

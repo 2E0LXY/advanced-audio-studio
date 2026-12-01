@@ -51,8 +51,8 @@ private:
     SpectrumWidget* spectrum_{};
     QTimer* timer_{};
     QCheckBox* fbGuard_{};
-    aas::SpectrumAnalyser fbAnalyser_{4096, 48000.0};
-    aas::FeedbackDetector fbDetector_;
+    std::array<aas::SpectrumAnalyser, 2> fbAnalyser_{aas::SpectrumAnalyser(4096, 48000.0), aas::SpectrumAnalyser(4096, 48000.0)};
+    std::array<aas::FeedbackDetector, 2> fbDetector_;
     aas::GraphicGains fbCuts_{};
     bool loading_ = false;
 };

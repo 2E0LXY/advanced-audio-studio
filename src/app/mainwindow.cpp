@@ -220,6 +220,7 @@ Settings MainWindow::gather() const {
 
 void MainWindow::applyToUi(const Settings& s) {
     loading_ = true;
+    fbCuts_ = s.graphicDb;
     inGain_->setValue(static_cast<int>(std::lround(s.inputGainDb)));
     outGain_->setValue(static_cast<int>(std::lround(s.outputGainDb)));
     bypass_->setChecked(s.bypass);
@@ -294,18 +295,23 @@ void MainWindow::tick() {
     if (engine_.running()) {
         float tmp[4096];
         std::size_t n;
-        while ((n = engine_.readTap(tmp, 4096)) > 0) {
-            spectrum_->push(tmp, n);
-            fbAnalyser_.push(tmp, n);
-        }
+        while ((n = engine_.readTap(tmp, 4096)) > 0) spectrum_->push(tmp, n);
+        // Feedback analysis uses each channel separately: the mono visual tap (L+R)/2 can cancel
+        // out-of-phase howl.
+        for (int ch = 0; ch < 2; ++ch)
+            while ((n = engine_.readChannelTap(ch, tmp, 4096)) > 0) fbAnalyser_[static_cast<std::size_t>(ch)].push(tmp, n);
         if (fbGuard_->isChecked()) {
-            fbAnalyser_.compute(0.0f);
-            if (const auto e = fbDetector_.update(fbAnalyser_, timer_->interval() / 1000.0)) {
-                aas::applyFeedbackCut(fbCuts_, e->freqHz);
-                aasLog(QString("Feedback detected at %1 Hz (peak %2 dB, prominence %3 dB): graphic EQ cut applied")
-                           .arg(e->freqHz, 0, 'f', 0).arg(e->peakDb, 0, 'f', 1).arg(e->prominenceDb, 0, 'f', 1));
-                status_->setText(QString("Feedback at %1 Hz: cut applied").arg(e->freqHz, 0, 'f', 0));
-                settingsChanged();
+            for (std::size_t ch = 0; ch < 2; ++ch) {
+                fbAnalyser_[ch].compute(0.0f);
+                if (const auto e = fbDetector_[ch].update(fbAnalyser_[ch], timer_->interval() / 1000.0)) {
+                    aas::applyFeedbackCut(fbCuts_, e->freqHz);
+                    for (auto& d : fbDetector_) d.suppress(d.cooldownSec()); // one cut per event, whichever channel saw it
+                    aasLog(QString("Feedback detected at %1 Hz on channel %2 (peak %3 dB, prominence %4 dB): graphic EQ cut applied")
+                               .arg(e->freqHz, 0, 'f', 0).arg(ch == 0 ? QStringLiteral("L") : QStringLiteral("R")).arg(e->peakDb, 0, 'f', 1).arg(e->prominenceDb, 0, 'f', 1));
+                    status_->setText(QString("Feedback at %1 Hz: cut applied").arg(e->freqHz, 0, 'f', 0));
+                    settingsChanged();
+                    break;
+                }
             }
         }
     }

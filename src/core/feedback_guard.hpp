@@ -63,6 +63,10 @@ public:
         return std::nullopt;
     }
 
+    // Start a quiet period (e.g. because a sibling detector, another channel, just fired).
+    void suppress(double sec) { cooldown_ = std::max(cooldown_, sec); reset(); }
+    double cooldownSec() const { return cfg_.cooldownSec; }
+
 private:
     void reset() { held_ = 0; }
     FeedbackConfig cfg_;
