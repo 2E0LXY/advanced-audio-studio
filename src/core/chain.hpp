@@ -113,6 +113,16 @@ struct Plan {
     Limiter::Cfg lim{};
 };
 
+static_assert(std::atomic<int>::is_always_lock_free, "the triple-buffer handoff must not fall back to a lock");
+
+// Threading contract:
+//  - Control side (update, setSampleRate, pendingSettings): any thread, any number of callers; calls
+//    are serialised by an internal mutex that the audio thread never touches.
+//  - Audio side (process, current, currentPlan): exactly ONE thread at a time, and process() is not
+//    re-entrant. current()/currentPlan() return references into the slot the audio thread owns:
+//    they stay valid only until the next process() call and must not be stored or used elsewhere.
+//  - process() performs a fixed, small number of atomic operations and no loops that depend on the
+//    control side. It is lock-free in practice; this code does not claim formal wait-freedom.
 class Chain {
 public:
     explicit Chain(double sampleRate = 48000.0) : sr_(validRate(sampleRate)) {

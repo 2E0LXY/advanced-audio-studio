@@ -55,9 +55,9 @@ Addresses ChatGPT review #151 findings 1, 2, 3, 5, 6 (and corrects finding 4's c
 | Finding | Before (PR #4) | Now |
 |---|---|---|
 | Incoherent publication | dirty flag set before graphic compensation/sample rate were updated | One immutable `Plan` per generation (sanitised settings, sample rate, compensation, all coefficients, dynamics configs), built under a control-side mutex and published through a lock-free triple buffer |
-| Audio-thread blocking | first block took a blocking mutex; later blocks used try_lock | Audio thread takes no lock at all (two wait-free atomic operations per block) |
+| Audio-thread blocking | first block took a blocking mutex; later blocks used try_lock | Audio thread takes no lock at all (two atomic exchanges per block; no claim of wait-freedom for the control side, which is mutex-serialised) |
 | RT coefficient maths | `apply()` ran trig/pow/exp on the audio thread | Audio thread only copies prepared values and starts coefficient glides (plain arithmetic) |
-| Filter clicks | coefficients hard-swapped | 20 ms per-sample linear coefficient glide (the (a1,a2) stability triangle is convex, so intermediate sets are stable); inactive bands glide to identity and are skipped |
+| Filter clicks | coefficients hard-swapped | 20 ms per-sample linear coefficient glide (the (a1,a2) stability triangle is convex, so intermediate sets are stable); an unchanged target never restarts a glide; switching a band off glides its numerator to its denominator (transparent pole/zero cancellation) and only skips it once its state has decayed, and switching on starts from that transparent form |
 | Channel handling | silent: only 2 channels processed | `Chain::processedChannels()` advertises 2; further channels pass through sanitised (tested) |
 | Sample-rate extremes | untested | 8 kHz to 768 kHz tested, unusable graphic bands dropped |
 
@@ -65,5 +65,8 @@ Evidence (automated, Linux g++13; ASan/UBSan and TSan clean, `-Werror`):
 - `tests/test_rt_safety.cpp`: `process()` completes while the control mutex is held by another party; 0 heap allocations on the audio thread in 3000 blocks with a concurrent publisher; about 4800 generations adopted under concurrent `update()`/`setSampleRate()` with 0 inconsistent (rate, targets, compensation and graphic coefficients agree); finite output.
 - `tests/test_transitions.cpp` (uses only the public API, so it also runs on the old Chain): largest post-change step relative to steady state. Old Chain: 79.9x (alternating graphic +/-12 dB flipped, 60 Hz tone), 4.6x (250 Hz), 1.8x (4 kHz), 1.75x (graphic +9 to -9). New Chain: worst 1.04x over 14 scenarios. A 5 ms glide still gave 1.51x at 60 Hz; 20 ms gives 1.04x.
 - CPU: 23.0 to 26.6 ms per audio second (stereo, all 41 bands active, -O2, x86-64 Linux): +16 %, about 2.7 % of one core.
+
+- `tests/test_rt_safety.cpp` (seeded, 150 trials, one change each; overshoot measured against the larger of the before/after peaks): old hard swap max 1.47x over 400 sweep trials; new glide 1.11x in the same sweep and 1.19x in the in-test sweep (bound asserted: 1.3x). Per-band gain changes were previously worse with a plain linear glide (1.90x vs 1.35x old); the transparent on/off form removed that. A mutation check (removing the unchanged-target early return) makes the repeated-update test fail.
+- Coefficient-coherence test records the maximum difference; the CI TSan failure seen once on GitHub runners is not root-caused (1e-9 tolerance is a workaround, not an explanation).
 
 Not covered: Windows execution of these tests (CI builds and runs them on Windows runners; no audio hardware), glide length versus perceived latency (20 ms is a parameter in `buildAndPublish`), dynamics-parameter changes (still applied instantly), headroom/true-peak protection (task #23), channel counts above 2.

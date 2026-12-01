@@ -78,6 +78,7 @@ struct BiquadCoeffs {
     }
 
     bool isIdentity() const { return b0 == 1 && b1 == 0 && b2 == 0 && a1 == 0 && a2 == 0; }
+    bool operator==(const BiquadCoeffs&) const = default;
 
     // Magnitude response in dB at frequency f.
     double magnitudeDb(double f, double sampleRate) const {
@@ -94,19 +95,34 @@ struct BiquadCoeffs {
 class Biquad {
 public:
     // Immediate change (use only when the filter is silent or for tests).
-    void setCoeffs(const BiquadCoeffs& c) { c_ = c; target_ = c; remaining_ = 0; identity_ = c.isIdentity(); }
+    void setCoeffs(const BiquadCoeffs& c) { c_ = c; target_ = c; remaining_ = 0; identity_ = c.isIdentity(); goIdle_ = false; }
 
-    // Glide linearly to `t` over `samples` samples. The stability triangle of (a1, a2) is convex, so
-    // every intermediate set of coefficients is stable when both end points are. Plain arithmetic
-    // only: safe on the audio thread. A filter that is idle (identity) starts from a cleared state.
+    // Glide linearly to `t` over `samples` samples. Plain arithmetic only: safe on the audio thread.
+    //  - An identity target switches the filter off. Instead of cutting it, the numerator glides to
+    //    the denominator (pole/zero cancellation, a transparent filter whose state then decays on
+    //    its own); only when that state is negligible does the filter go idle and get skipped.
+    //  - Switching on from idle starts from the target's own transparent form (numerator equal to
+    //    the denominator) with a cleared state, so the poles never move while the zeros glide in.
+    //  - Active-to-active changes glide all five coefficients; the (a1, a2) stability triangle is
+    //    convex, so intermediate sets are stable when both end points are. An unchanged target never
+    //    restarts a glide in progress.
     void rampTo(const BiquadCoeffs& t, int samples) {
-        if (identity_ && remaining_ == 0) { if (t.isIdentity()) return; z1_ = z2_ = 0; }
-        target_ = t;
-        identity_ = false; // processing is needed until a ramp to identity has finished
-        if (samples <= 1) { c_ = t; remaining_ = 0; identity_ = t.isIdentity(); return; }
-        const double k = 1.0 / samples;
-        d_ = {(t.b0 - c_.b0) * k, (t.b1 - c_.b1) * k, (t.b2 - c_.b2) * k, (t.a1 - c_.a1) * k, (t.a2 - c_.a2) * k};
-        remaining_ = samples;
+        const bool toIdentity = t.isIdentity();
+        if (idle()) {
+            if (toIdentity) return;
+            z1_ = z2_ = 0;
+            c_ = transparent(t);
+            identity_ = false;
+        } else if (toIdentity) {
+            if (goIdle_) return;                       // already on its way out
+            goIdle_ = true;
+            beginGlide(transparent(c_), samples);
+            return;
+        } else if (t == target_ && !goIdle_) {
+            return;
+        }
+        goIdle_ = false;
+        beginGlide(t, samples);
     }
     // True when the filter is exactly identity and not moving: the caller may skip process().
     bool idle() const { return identity_ && remaining_ == 0; }
@@ -116,12 +132,16 @@ public:
     float process(float x) {
         if (remaining_ > 0) {
             c_.b0 += d_.b0; c_.b1 += d_.b1; c_.b2 += d_.b2; c_.a1 += d_.a1; c_.a2 += d_.a2;
-            if (--remaining_ == 0) { c_ = target_; identity_ = c_.isIdentity(); }
+            if (--remaining_ == 0) { c_ = target_; identity_ = c_.isIdentity() && !goIdle_; }
         }
         const double in = x;
         const double out = c_.b0 * in + z1_;
         z1_ = c_.b1 * in - c_.a1 * out + z2_;
         z2_ = c_.b2 * in - c_.a2 * out;
+        if (goIdle_ && remaining_ == 0 && std::fabs(z1_) < 1e-9 && std::fabs(z2_) < 1e-9) {
+            c_ = target_ = BiquadCoeffs{}; z1_ = z2_ = 0; identity_ = true; goIdle_ = false; // switched off
+            return static_cast<float>(out);
+        }
         // Self-heal: a NaN/Inf or runaway state (comparison is false for NaN) is cleared at once
         // instead of silencing the channel until restart.
         if (!(std::fabs(z1_) < 1e15 && std::fabs(z2_) < 1e15)) {
@@ -132,9 +152,18 @@ public:
     }
 
 private:
+    static BiquadCoeffs transparent(const BiquadCoeffs& t) { return {1.0, t.a1, t.a2, t.a1, t.a2}; }
+    void beginGlide(const BiquadCoeffs& t, int samples) {
+        target_ = t;
+        if (samples <= 1) { c_ = t; remaining_ = 0; return; }
+        const double k = 1.0 / samples;
+        d_ = {(t.b0 - c_.b0) * k, (t.b1 - c_.b1) * k, (t.b2 - c_.b2) * k, (t.a1 - c_.a1) * k, (t.a2 - c_.a2) * k};
+        remaining_ = samples;
+    }
     BiquadCoeffs c_{}, target_{}, d_{0, 0, 0, 0, 0};
     int remaining_ = 0;
     bool identity_ = true;
+    bool goIdle_ = false;
     double z1_ = 0, z2_ = 0;
 };
 

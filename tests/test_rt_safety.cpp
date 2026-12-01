@@ -166,6 +166,93 @@ int main() {
         CHECK(pass && fin, "channels beyond the first two pass through untouched and sanitised");
     }
 
+    // 8. Unrelated updates must not restart a pending glide (unchanged coefficient targets are no-ops).
+    {
+        auto tone = [](std::size_t n, std::size_t off) {
+            std::vector<float> v(n);
+            for (std::size_t i = 0; i < n; ++i) v[i] = 0.1f * float(std::sin(2 * 3.14159265358979 * 1000.0 * double(i + off) / 48000.0));
+            return v;
+        };
+        auto rms = [](const float* p, std::size_t n) { double a = 0; for (std::size_t i = 0; i < n; ++i) a += double(p[i]) * p[i]; return std::sqrt(a / double(n)); };
+        Settings a; a.limiter.enabled = a.comp.enabled = a.gate.enabled = false;
+        Settings b = a; b.bands[5].gainDb = 9.0f;
+        Chain ref(48000.0); ref.update(b);
+        auto rv = tone(48000, 0); ref.process(rv.data(), rv.size(), 1);
+        const double target = rms(rv.data() + 38400, 4800);
+        Chain c(48000.0); c.update(a);
+        auto pre = tone(4800, 0); c.process(pre.data(), pre.size(), 1);
+        c.update(b);
+        // 1 ms blocks; each block a different, EQ-irrelevant change (gate threshold, gate disabled)
+        std::vector<float> out; std::size_t off = 4800;
+        for (int blk = 0; blk < 60; ++blk) {
+            Settings t = b; t.gate.thresholdDb = -80.0f + float(blk) * 0.5f;
+            c.update(t);
+            auto v = tone(48, off); c.process(v.data(), v.size(), 1); off += 48;
+            out.insert(out.end(), v.begin(), v.end());
+        }
+        const double lvl = rms(out.data() + out.size() - 480, 480);
+        const double err = std::fabs(20 * std::log10(lvl / target));
+        std::printf("      level error after 60 ms of unrelated updates: %.3f dB\n", err);
+        CHECK(err < 0.05, "unrelated updates do not restart a pending EQ glide");
+    }
+
+    // 9. Seeded worst-case transition sweep: single changes never overshoot the settled level by much.
+    {
+        unsigned x = 12345;
+        auto rnd = [&] { x = x * 1664525u + 1013904223u; return double(x >> 8) / 16777216.0; };
+        double worst = 0; int worstTrial = -1;
+        for (int t = 0; t < 150; ++t) {
+            Settings a; a.limiter.enabled = a.comp.enabled = a.gate.enabled = false;
+            for (int k = 0; k < 3; ++k) { auto& bd = a.bands[int(rnd() * 10)]; bd.gainDb = float(rnd() * 12 - 6); bd.q = float(0.5 + rnd() * 4); }
+            a.graphicEnabled = rnd() < 0.5;
+            for (auto& g : a.graphicDb) g = float(rnd() * 12 - 6);
+            Settings b = a;
+            const int kind = int(rnd() * 3), bi = int(rnd() * 10);
+            if (kind == 0) b.bands[bi].gainDb = float(rnd() * 24 - 12);
+            else if (kind == 1) { b.graphicEnabled = true; b.graphicDb[int(rnd() * 31)] = float(rnd() * 24 - 12); }
+            else b.bands[bi].q = float(0.4 + rnd() * 8);
+            const double f = 60 * std::pow(100.0, rnd());
+            auto gen = [&](std::size_t n, std::size_t off) {
+                std::vector<float> v(n);
+                for (std::size_t i = 0; i < n; ++i) v[i] = 0.05f * float(std::sin(2 * 3.14159265358979 * f * double(i + off) / 48000.0));
+                return v;
+            };
+            auto peak = [](const float* p, std::size_t n) { double m = 0; for (std::size_t i = 0; i < n; ++i) m = std::max(m, double(std::fabs(p[i]))); return m; };
+            Chain r(48000.0); r.update(b);
+            auto rv = gen(48000, 0); r.process(rv.data(), rv.size(), 1);
+            const double ref = peak(rv.data() + 24000, 24000);
+            Chain c(48000.0); c.update(a);
+            auto pv = gen(24000, 0); c.process(pv.data(), pv.size(), 1);
+            const double before = peak(pv.data() + 12000, 12000);
+            c.update(b);
+            auto tv = gen(24000, 24000); c.process(tv.data(), tv.size(), 1);
+            const double ratio = peak(tv.data(), 4800) / std::max({ref, before, 1e-4}); // overshoot beyond BOTH end states
+            if (ratio > worst) { worst = ratio; worstTrial = t; }
+        }
+        std::printf("      worst single-change overshoot ratio: %.3f (trial %d)\n", worst, worstTrial);
+        CHECK(worst < 1.3, "single-parameter transitions stay within 1.3x of the larger end-state peak (150 seeded trials)");
+    }
+
+    // 10. Slot ownership: while the publisher runs, the audio side's current plan is not touched.
+    {
+        Chain c(48000.0);
+        std::vector<float> v(480, 0.1f);
+        c.process(v.data(), v.size(), 1);
+        auto checksum = [](const Plan& p) {
+            double h = double(p.generation) + p.sr;
+            for (auto& q : p.eq) h = h * 1.0000001 + q.b0 + 2 * q.b1 + 3 * q.b2 + 5 * q.a1 + 7 * q.a2;
+            for (auto& q : p.geq) h = h * 1.0000001 + q.b0 + 2 * q.b1 + 3 * q.b2 + 5 * q.a1 + 7 * q.a2;
+            return h;
+        };
+        std::atomic<bool> run{true};
+        std::thread pub([&] { unsigned n = 0; while (run.load()) { Settings s; s.bands[3].gainDb = float(n++ % 24) - 12; s.graphicEnabled = true; s.graphicDb[n % 31] = float(n % 12); c.update(s); } });
+        const double before = checksum(c.currentPlan());
+        double after = before; bool stable = true;
+        for (int i = 0; i < 200000; ++i) { after = checksum(c.currentPlan()); if (after != before) { stable = false; break; } }
+        run = false; pub.join();
+        CHECK(stable, "front plan is unchanged by concurrent publishing until process() adopts a new one");
+    }
+
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;
 }
