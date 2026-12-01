@@ -58,6 +58,10 @@ if(AAS_BUILD_TESTS)
         target_compile_options(test_transitions PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME transitions COMMAND test_transitions)
+
+    add_executable(test_response_integration tests/test_response_integration.cpp)
+    target_link_libraries(test_response_integration PRIVATE aas_core Threads::Threads)
+    add_test(NAME response_integration COMMAND test_response_integration)
 endif()
 
 if(AAS_BUILD_APP AND WIN32)
