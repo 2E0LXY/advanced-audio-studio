@@ -3,6 +3,7 @@
 #include "../src/core/chain.hpp"
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -101,6 +102,7 @@ int main() {
             }
         });
         std::vector<float> v(128, 0.05f);
+        double maxDiff = 0;
         long checked = 0, bad = 0, nonFinite = 0, badRate = 0, badTarget = 0, badApplied = 0, badCoeff = 0;
         std::uint64_t lastGen = 0;
         const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -121,12 +123,15 @@ int main() {
             for (int b = 0; b < kGraphicBands; ++b) {
                 const bool active = graphicBandUsable(b, p.sr) && std::fabs(p.s.graphicApplied[b]) > 0.01f;
                 const auto want = active ? BiquadCoeffs::make(FilterType::Peaking, p.sr, kGraphicFreqs[b], kGraphicQ, p.s.graphicApplied[b]) : BiquadCoeffs{};
-                if (p.geq[b].b0 != want.b0 || p.geq[b].a1 != want.a1 || p.geq[b].a2 != want.a2) { ++bad; ++badCoeff; break; }
+                const double dif = std::max({std::fabs(p.geq[b].b0 - want.b0), std::fabs(p.geq[b].b1 - want.b1), std::fabs(p.geq[b].b2 - want.b2),
+                                             std::fabs(p.geq[b].a1 - want.a1), std::fabs(p.geq[b].a2 - want.a2)});
+                maxDiff = std::max(maxDiff, dif);
+                if (dif > 1e-9) { ++bad; ++badCoeff; break; }
             }
         }
         stop = true; ctl.join();
         char m[256];
-        std::snprintf(m, sizeof m, "%ld generations adopted, %ld inconsistent (rate %ld, target %ld, compensation %ld, coefficients %ld)", checked, bad, badRate, badTarget, badApplied, badCoeff);
+        std::snprintf(m, sizeof m, "%ld generations adopted, %ld inconsistent (rate %ld, target %ld, compensation %ld, coefficients %ld; max coefficient difference %.3g)", checked, bad, badRate, badTarget, badApplied, badCoeff, maxDiff);
         CHECK(checked > 20 && bad == 0, m);
         CHECK(nonFinite == 0, "output stays finite under concurrent updates");
     }
