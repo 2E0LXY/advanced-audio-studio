@@ -1,0 +1,61 @@
+name: release
+
+# Tags and publishes a release when VERSION changes on main. Tags are never pushed by hand.
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: v
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Bad VERSION: $v" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Skip if tag exists
+        id: t
+        shell: pwsh
+        run: |
+          git fetch --tags
+          $exists = git tag -l "v${{ steps.v.outputs.version }}"
+          "exists=$([bool]$exists)" >> $env:GITHUB_OUTPUT
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: steps.t.outputs.exists != 'True'
+      - uses: jurplel/install-qt-action@v4
+        if: steps.t.outputs.exists != 'True'
+        with:
+          version: 6.7.*
+          arch: win64_msvc2019_64
+          cache: true
+      - name: Build and test
+        if: steps.t.outputs.exists != 'True'
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+      - name: Package
+        if: steps.t.outputs.exists != 'True'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item build/AdvancedAudioStudio.exe dist/
+          windeployqt --release --no-translations dist/AdvancedAudioStudio.exe
+          Compress-Archive -Path dist/* -DestinationPath AdvancedAudioStudio-${{ steps.v.outputs.version }}-win64.zip
+      - name: Publish
+        if: steps.t.outputs.exists != 'True'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ steps.v.outputs.version }}" "AdvancedAudioStudio-${{ steps.v.outputs.version }}-win64.zip" `
+            --target "${{ github.sha }}" --title "v${{ steps.v.outputs.version }}" --prerelease `
+            --notes "Automated build. Compiled and tested by CI (unit tests only). NOT tested on audio hardware or WASAPI devices; the Qt UI is untested. Pre-release."
