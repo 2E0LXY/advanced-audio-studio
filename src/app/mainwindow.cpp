@@ -132,6 +132,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     pl->addWidget(compThr_, 2, 1);
     pl->addWidget(compRatio_, 2, 2);
     pl->addWidget(compMakeup_, 2, 3);
+    fbGuard_ = new QCheckBox("Feedback guard", pBox);
+    fbGuard_->setChecked(true);
+    fbGuard_->setToolTip("Detects a howling feedback loop and cuts that frequency on the graphic EQ");
+    auto* fbClear = new QPushButton("Clear feedback cuts", pBox);
+    pl->addWidget(fbGuard_, 4, 0);
+    pl->addWidget(fbClear, 4, 1);
+    connect(fbClear, &QPushButton::clicked, this, &MainWindow::clearFeedbackCuts);
     pl->addWidget(lim_, 3, 0);
     pl->addWidget(limCeil_, 3, 1);
     root->addWidget(pBox);
@@ -206,6 +213,8 @@ Settings MainWindow::gather() const {
     s.comp.makeupDb = static_cast<float>(compMakeup_->value());
     s.limiter.enabled = lim_->isChecked();
     s.limiter.ceilingDb = static_cast<float>(limCeil_->value());
+    s.graphicDb = fbCuts_;
+    s.graphicEnabled = std::any_of(fbCuts_.begin(), fbCuts_.end(), [](float g) { return g != 0.0f; });
     return s;
 }
 
@@ -273,13 +282,32 @@ void MainWindow::toggleRun() {
     status_->setText("Running (48 kHz, float32)");
 }
 
+void MainWindow::clearFeedbackCuts() {
+    fbCuts_.fill(0.0f);
+    aasLog("Feedback cuts cleared");
+    settingsChanged();
+}
+
 void MainWindow::tick() {
     inMeter_->setValue(dbToMeter(engine_.takeInputPeak()));
     outMeter_->setValue(dbToMeter(engine_.takeOutputPeak()));
     if (engine_.running()) {
         float tmp[4096];
         std::size_t n;
-        while ((n = engine_.readTap(tmp, 4096)) > 0) spectrum_->push(tmp, n);
+        while ((n = engine_.readTap(tmp, 4096)) > 0) {
+            spectrum_->push(tmp, n);
+            fbAnalyser_.push(tmp, n);
+        }
+        if (fbGuard_->isChecked()) {
+            fbAnalyser_.compute(0.0f);
+            if (const auto e = fbDetector_.update(fbAnalyser_, timer_->interval() / 1000.0)) {
+                aas::applyFeedbackCut(fbCuts_, e->freqHz);
+                aasLog(QString("Feedback detected at %1 Hz (peak %2 dB, prominence %3 dB): graphic EQ cut applied")
+                           .arg(e->freqHz, 0, 'f', 0).arg(e->peakDb, 0, 'f', 1).arg(e->prominenceDb, 0, 'f', 1));
+                status_->setText(QString("Feedback at %1 Hz: cut applied").arg(e->freqHz, 0, 'f', 0));
+                settingsChanged();
+            }
+        }
     }
     spectrum_->refresh();
     if (engine_.failed()) {
