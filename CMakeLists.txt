@@ -64,6 +64,7 @@ if(AAS_BUILD_APP AND WIN32)
     find_package(Qt6 REQUIRED COMPONENTS Widgets)
     set(CMAKE_AUTOMOC ON)
     add_executable(AdvancedAudioStudio WIN32
+        src/app/logger.hpp
         src/app/main.cpp
         src/app/mainwindow.cpp
         src/app/mainwindow.hpp
@@ -75,7 +76,7 @@ if(AAS_BUILD_APP AND WIN32)
         src/audio/ring_buffer.hpp)
     target_link_libraries(AdvancedAudioStudio PRIVATE aas_core Qt6::Widgets
         ole32 avrt uuid propsys)
-    target_compile_definitions(AdvancedAudioStudio PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    target_compile_definitions(AdvancedAudioStudio PRIVATE AAS_VERSION_STR="${PROJECT_VERSION}" NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
     if(MSVC)
         target_compile_options(AdvancedAudioStudio PRIVATE /W4 /permissive-)
     endif()

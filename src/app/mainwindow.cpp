@@ -1,4 +1,5 @@
 #include "mainwindow.hpp"
+#include "logger.hpp"
 #include "preset.hpp"
 #include "spectrumwidget.hpp"
 
@@ -244,25 +245,30 @@ void MainWindow::resetEq() {
 void MainWindow::toggleRun() {
     if (engine_.running()) {
         engine_.stop();
+        aasLog("Engine stopped by user");
         runBtn_->setText("Start");
         status_->setText("Stopped");
         return;
     }
     if (inDevs_.empty() || outDevs_.empty()) {
+        aasLogError("Start refused: no audio devices found");
         QMessageBox::warning(this, "Advanced Audio Studio", "No audio devices found.");
         return;
     }
     const auto in = inCombo_->currentData().toString().toStdWString();
     const auto out = outCombo_->currentData().toString().toStdWString();
     if (in == out) {
+        aasLogError("Start refused: input and output are the same device");
         QMessageBox::warning(this, "Advanced Audio Studio", "Input and output must be different devices.");
         return;
     }
     std::string err;
     if (!engine_.start(in, out, err)) {
+        aasLogError("Engine start failed: " + QString::fromStdString(err));
         QMessageBox::critical(this, "Advanced Audio Studio", QString::fromStdString(err));
         return;
     }
+    aasLog("Engine started (user action)");
     runBtn_->setText("Stop");
     status_->setText("Running (48 kHz, float32)");
 }
@@ -278,6 +284,7 @@ void MainWindow::tick() {
     spectrum_->refresh();
     if (engine_.failed()) {
         const QString e = QString::fromStdString(engine_.lastError());
+        aasLogError("Engine failed at runtime: " + e);
         engine_.stop();
         runBtn_->setText("Start");
         status_->setText("Stopped: " + e);
