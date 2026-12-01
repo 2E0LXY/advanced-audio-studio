@@ -101,7 +101,7 @@ int main() {
             }
         });
         std::vector<float> v(128, 0.05f);
-        long checked = 0, bad = 0, nonFinite = 0;
+        long checked = 0, bad = 0, nonFinite = 0, badRate = 0, badTarget = 0, badApplied = 0, badCoeff = 0;
         std::uint64_t lastGen = 0;
         const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (std::chrono::steady_clock::now() < end) {
@@ -111,21 +111,22 @@ int main() {
             if (p.generation == lastGen || p.generation == 1) continue; // 1 = construction defaults
             lastGen = p.generation; ++checked;
             int r = p.sr == rates[0] ? 0 : (p.sr == rates[1] ? 1 : -1);
-            if (r < 0) { ++bad; continue; }
+            if (r < 0) { ++bad; ++badRate; continue; }
             // targets are one of the two published sets, and compensation was solved for this rate
             const bool defaults = !p.s.graphicEnabled && p.s.graphicDb == GraphicGains{}; // setSampleRate before any update()
             int k = p.s.graphicDb == t[0] ? 0 : (p.s.graphicDb == t[1] ? 1 : -1);
             if (defaults) { if (p.s.graphicApplied != GraphicGains{}) ++bad; continue; }
-            if (k < 0 || p.s.graphicApplied != expect[r][k]) { ++bad; continue; }
+            if (k < 0) { ++bad; ++badTarget; continue; }
+            if (p.s.graphicApplied != expect[r][k]) { ++bad; ++badApplied; continue; }
             for (int b = 0; b < kGraphicBands; ++b) {
                 const bool active = graphicBandUsable(b, p.sr) && std::fabs(p.s.graphicApplied[b]) > 0.01f;
                 const auto want = active ? BiquadCoeffs::make(FilterType::Peaking, p.sr, kGraphicFreqs[b], kGraphicQ, p.s.graphicApplied[b]) : BiquadCoeffs{};
-                if (p.geq[b].b0 != want.b0 || p.geq[b].a1 != want.a1 || p.geq[b].a2 != want.a2) { ++bad; break; }
+                if (p.geq[b].b0 != want.b0 || p.geq[b].a1 != want.a1 || p.geq[b].a2 != want.a2) { ++bad; ++badCoeff; break; }
             }
         }
         stop = true; ctl.join();
-        char m[128];
-        std::snprintf(m, sizeof m, "%ld generations adopted, %ld inconsistent", checked, bad);
+        char m[256];
+        std::snprintf(m, sizeof m, "%ld generations adopted, %ld inconsistent (rate %ld, target %ld, compensation %ld, coefficients %ld)", checked, bad, badRate, badTarget, badApplied, badCoeff);
         CHECK(checked > 20 && bad == 0, m);
         CHECK(nonFinite == 0, "output stays finite under concurrent updates");
     }
