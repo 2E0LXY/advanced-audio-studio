@@ -176,6 +176,8 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
     chain_.setSampleRate(kRate);
     ring_.clear();
     tap_.clear();
+    tapL_.clear();
+    tapR_.clear();
     underruns_ = 0;
     droppedSamples_ = 0;
     ResetEvent(d_->stopEvt.h);
@@ -186,9 +188,11 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
         ComScope c;
         MmcssScope m;
         HANDLE waits[2] = {d_->stopEvt.h, d_->capEvt.h};
-        std::vector<float> tmp, mono;
+        std::vector<float> tmp, mono, left, right;
         tmp.resize(static_cast<size_t>(kMaxChunkFrames) * kChannels);
         mono.resize(kMaxChunkFrames);
+        left.resize(kMaxChunkFrames);
+        right.resize(kMaxChunkFrames);
         while (true) {
             const DWORD w = WaitForMultipleObjects(2, waits, FALSE, 2000);
             if (w == WAIT_OBJECT_0) break;
@@ -227,9 +231,14 @@ bool WasapiEngine::start(const std::wstring& captureId, const std::wstring& rend
 
                     ring_.write(tmp.data(), cnt);
 
-                    for (UINT32 i = 0; i < n; ++i)
+                    for (UINT32 i = 0; i < n; ++i) {
                         mono[i] = 0.5f * (tmp[i * kChannels] + tmp[i * kChannels + 1]);
+                        left[i] = tmp[i * kChannels];
+                        right[i] = tmp[i * kChannels + 1];
+                    }
                     tap_.write(mono.data(), n);
+                    tapL_.write(left.data(), n);
+                    tapR_.write(right.data(), n);
                 }
                 d_->capSvc->ReleaseBuffer(frames);
                 h = d_->capSvc->GetNextPacketSize(&pkt);

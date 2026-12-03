@@ -103,7 +103,7 @@ private:
 
 struct LimiterParams {
     bool enabled = true;
-    float ceilingDb = -1.0f;
+    float ceilingDb = -3.0f;
     float releaseMs = 80.0f;
 };
 

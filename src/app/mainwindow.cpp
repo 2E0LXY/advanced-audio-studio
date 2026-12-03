@@ -132,6 +132,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     pl->addWidget(compThr_, 2, 1);
     pl->addWidget(compRatio_, 2, 2);
     pl->addWidget(compMakeup_, 2, 3);
+    fbGuard_ = new QCheckBox("Feedback guard", pBox);
+    fbGuard_->setChecked(true);
+    fbGuard_->setToolTip("Detects a howling feedback loop and cuts that frequency on the graphic EQ");
+    auto* fbClear = new QPushButton("Clear feedback cuts", pBox);
+    pl->addWidget(fbGuard_, 4, 0);
+    pl->addWidget(fbClear, 4, 1);
+    connect(fbClear, &QPushButton::clicked, this, &MainWindow::clearFeedbackCuts);
     pl->addWidget(lim_, 3, 0);
     pl->addWidget(limCeil_, 3, 1);
     root->addWidget(pBox);
@@ -206,11 +213,14 @@ Settings MainWindow::gather() const {
     s.comp.makeupDb = static_cast<float>(compMakeup_->value());
     s.limiter.enabled = lim_->isChecked();
     s.limiter.ceilingDb = static_cast<float>(limCeil_->value());
+    s.graphicDb = fbCuts_;
+    s.graphicEnabled = std::any_of(fbCuts_.begin(), fbCuts_.end(), [](float g) { return g != 0.0f; });
     return s;
 }
 
 void MainWindow::applyToUi(const Settings& s) {
     loading_ = true;
+    fbCuts_ = s.graphicDb;
     inGain_->setValue(static_cast<int>(std::lround(s.inputGainDb)));
     outGain_->setValue(static_cast<int>(std::lround(s.outputGainDb)));
     bypass_->setChecked(s.bypass);
@@ -273,6 +283,12 @@ void MainWindow::toggleRun() {
     status_->setText("Running (48 kHz, float32)");
 }
 
+void MainWindow::clearFeedbackCuts() {
+    fbCuts_.fill(0.0f);
+    aasLog("Feedback cuts cleared");
+    settingsChanged();
+}
+
 void MainWindow::tick() {
     inMeter_->setValue(dbToMeter(engine_.takeInputPeak()));
     outMeter_->setValue(dbToMeter(engine_.takeOutputPeak()));
@@ -280,6 +296,24 @@ void MainWindow::tick() {
         float tmp[4096];
         std::size_t n;
         while ((n = engine_.readTap(tmp, 4096)) > 0) spectrum_->push(tmp, n);
+        // Feedback analysis uses each channel separately: the mono visual tap (L+R)/2 can cancel
+        // out-of-phase howl.
+        for (int ch = 0; ch < 2; ++ch)
+            while ((n = engine_.readChannelTap(ch, tmp, 4096)) > 0) fbAnalyser_[static_cast<std::size_t>(ch)].push(tmp, n);
+        if (fbGuard_->isChecked()) {
+            for (std::size_t ch = 0; ch < 2; ++ch) {
+                fbAnalyser_[ch].compute(0.0f);
+                if (const auto e = fbDetector_[ch].update(fbAnalyser_[ch], timer_->interval() / 1000.0)) {
+                    aas::applyFeedbackCut(fbCuts_, e->freqHz);
+                    for (auto& d : fbDetector_) d.suppress(d.cooldownSec()); // one cut per event, whichever channel saw it
+                    aasLog(QString("Feedback detected at %1 Hz on channel %2 (peak %3 dB, prominence %4 dB): graphic EQ cut applied")
+                               .arg(e->freqHz, 0, 'f', 0).arg(ch == 0 ? QStringLiteral("L") : QStringLiteral("R")).arg(e->peakDb, 0, 'f', 1).arg(e->prominenceDb, 0, 'f', 1));
+                    status_->setText(QString("Feedback at %1 Hz: cut applied").arg(e->freqHz, 0, 'f', 0));
+                    settingsChanged();
+                    break;
+                }
+            }
+        }
     }
     spectrum_->refresh();
     if (engine_.failed()) {

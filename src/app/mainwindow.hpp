@@ -1,4 +1,5 @@
 #pragma once
+#include "../core/feedback_guard.hpp"
 #include "../audio/wasapi_engine.hpp"
 
 #include <QMainWindow>
@@ -29,6 +30,7 @@ private slots:
     void savePreset();
     void loadPreset();
     void resetEq();
+    void clearFeedbackCuts();
 
 private:
     aas::Settings gather() const;
@@ -48,5 +50,9 @@ private:
     std::array<QLabel*, aas::kNumBands> bandLabels_{};
     SpectrumWidget* spectrum_{};
     QTimer* timer_{};
+    QCheckBox* fbGuard_{};
+    std::array<aas::SpectrumAnalyser, 2> fbAnalyser_{aas::SpectrumAnalyser(4096, 48000.0), aas::SpectrumAnalyser(4096, 48000.0)};
+    std::array<aas::FeedbackDetector, 2> fbDetector_;
+    aas::GraphicGains fbCuts_{};
     bool loading_ = false;
 };
